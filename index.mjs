@@ -193,7 +193,8 @@ function catalogFrom(payload) {
 }
 
 async function fetchCatalog(fetchImpl = fetch) {
-  const { response, body } = await requestJson(API_ORIGIN, cookieJarFrom(""), "/models", { fetchImpl })
+  // API_BASE already carries /v1; the catalog lives at <base>/models.
+  const { response, body } = await requestJson(API_BASE, cookieJarFrom(""), "/models", { fetchImpl })
   if (!response.ok) throw new Error(`ModelScope 模型目录 HTTP ${response.status}`)
   return catalogFrom(body)
 }
