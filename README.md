@@ -18,7 +18,7 @@ ModelScope 魔搭魔粒增强插件（Magpie）：模型调用 + 魔粒用量面
 ## 安装
 
 ```powershell
-magpie plugin add "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-msmoli-plus"
+magpie plugin add github:nircikt/magpie-msmoli
 magpie plugin login msmoli-plus api
 ```
 

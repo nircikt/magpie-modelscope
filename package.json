@@ -14,7 +14,7 @@
   ],
   "keywords": [
     "magpie",
-    "model\u0073cope",
+    "modelscope",
     "magicube",
     "openai-compatible",
     "usage"
@@ -27,6 +27,11 @@
     "test": "node --test"
   },
   "magpie": {
-    "icon": "https://www.model\u0073cope.cn/favicon.ico"
-  }
+    "icon": "https://www.modelscope.cn/favicon.ico"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nircikt/magpie-msmoli.git"
+  },
+  "homepage": "https://github.com/nircikt/magpie-msmoli"
 }
