@@ -1,0 +1,32 @@
+{
+  "name": "magpie-plugin-msmoli-plus",
+  "version": "0.3.0",
+  "description": "ModelScope Magicube usage dashboard, human-driven rewards checklist, and OpenAI-compatible model provider for Magpie",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "README.md",
+    "tasks.html",
+    "test/plugin.test.mjs",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "model\u0073cope",
+    "magicube",
+    "openai-compatible",
+    "usage"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.13"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "magpie": {
+    "icon": "https://www.model\u0073cope.cn/favicon.ico"
+  }
+}

@@ -1,0 +1,76 @@
+# magpie-plugin-msmoli-plus
+
+ModelScope 魔粒增强插件（Magpie）：模型调用 + 魔粒用量面板 + 每日自动登录与自动喜欢任务。
+
+## 功能
+
+| 能力 | 说明 |
+|---|---|
+| 🗓️ **每日自动登录** | 签到钩子调用 `GET /api/v1/users/login/info`，触发站点每日发放：注册并登录 +200 魔粒、绑定阿里云 +50 魔粒（当日有效，24h 过期） |
+| ❤️ **自动喜欢任务** | 同一签到流程顺手对真实模型执行 `PUT /api/v1/models/<model>/stars`，收藏/喜欢任务 +2 魔粒/次，受站点当日剩余次数（`earn/rules` 的 `today_remain`）与插件开关双重约束 |
+| 📊 **魔粒用量卡片** | 余额、当日入账/支出、今日 API 调用次数、今日还可喜欢次数、最近到期时间 |
+| 🧠 **模型调用** | 官方 OpenAI 兼容 API `https://api-inference.model%73cope.cn/v1`；目录实时读取 `/v1/models`，失败时保留兜底模型 |
+| 🔄 **会话轮换自愈** | ModelScope 会用 `Set-Cookie` 轮换 `m_session_id`（实测：旧令牌立即 401）。插件维护 cookie jar，并把轮换后的令牌回写到账号，宿主重启后仍可用 |
+| 🪪 **任务清单页** | `tasks.html`：官方奖励条件清单，可本地勾选（浏览器 localStorage），用于跟踪需人工完成的长期任务 |
+
+插件不模拟发布 AIGC 作品、邀请新用户等需要真实内容的行为；这些规则无法也不应伪造，见下方「边界」。
+
+## 安装
+
+```powershell
+magpie plugin add "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-msmoli-plus"
+magpie plugin login msmoli-plus api
+```
+
+在提示中粘贴 ModelScope Access Token（<https://www.model%73cope.cn/my/myaccesstoken>），然后启用 `msmoli-plus` provider，并把插件签到开关打开。
+
+### 选项（Providers → msmoli-plus → Options）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `auto_likes` | `5` | 每日自动喜欢次数（0 = 关闭）；站点当日剩余不足时取较小值 |
+| `like_models` | 内置 8 个线上模型 | 英文逗号分隔的模型 ID 列表，如 `Qwen/Qwen3.5-35B-A3B,Qwen/Qwen3.8-27B`；已下线的会被跳过 |
+
+## 实测证据（2026-12-06，真实账号）
+
+- 签到+自动喜欢实机运行：`interaction_like` 当日计数 2 → 5 → 7（每次 +2 次 +4 魔粒），与站点 `earn/rules` 计数逐次一致。
+- 用量钩子实机读数：`余额 263 魔粒 · 今日用 1 / 入账 264 · 今日 API 调用 1 次 · 今日还可喜欢 3 次 · 今日登录奖励 已领`。
+  三个数字互相验证：入账 264 = 登录 250（200+50）+ 喜欢 7×2；余额 263 = 264 − 消耗 1；剩余 3 = 上限 10 − 已做 7。
+- 轮换令牌仍可作推理 Bearer：`GET /v1/models` 与 `POST /v1/chat/completions` 均 200（不是两套凭据）。
+- 接口（仅凭 `Cookie: m_session_id=<token>`）：
+  - 登录发放：`GET /api/v1/users/login/info`（同时下发 `csrf_token`/`csrf_session`）
+  - 喜欢：`PUT /api/v1/models/<model>/stars`，头 `X-CSRF-TOKEN = decodeURIComponent(csrf_token)`
+  - 余额：`GET /openapi/v1/magicubes/balance`
+  - 流水：`GET /openapi/v1/magicubes/transactions?page=1&page_size=50`（`total_amount` 为金额字段，`EARN`/`SPEND_CONFIRM` 计数）
+  - 规则目录：`GET /openapi/v1/magicubes/earn/rules`（`daily_cap`/`today_remain` 节流依据）
+  - 今日调用：`GET /api/v1/inference/rate-limit` → `Data.currentUsagePerDay`
+- **会话轮换陷阱**：用 token 触发任一需要登录的接口后，站点可能通过 `Set-Cookie` 发新 `m_session_id`，旧令牌立即 401。插件每次请求吸收 `Set-Cookie`，签到末尾把新令牌写回（`client.auth.set`）。
+
+## 边界（不能自动化的规则）
+
+以下规则需要真实的人为行为，插件不伪造（官方规则 4.1.2 明令禁止第三方工具刷分，违规可冻结权益/拉黑）：
+
+- 发布 AIGC 作品 / 公开 LoRA（需真实内容创作）
+- 影响力激励（浏览量、下载量、反馈量达到门槛）
+- 邀请拉新 / 受邀注册（需真实新用户）
+- 邮箱验证、个人介绍、主页配置（一次性，需本人在网页完成）
+- 勋章激励（`badge_magicube_shortterm`，触发入口未公开）
+
+## 测试
+
+```powershell
+& 'D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe' --test '.\magpie-msmoli-plus\test\plugin.test.mjs'
+```
+
+17 项单元测试（模拟响应，不发真实请求）；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+
+## 官方资料
+
+- [魔粒体系说明](https://www.model%73cope.cn/docs/magicube/intro.md)
+- [API-Inference 介绍](https://www.model%73cope.cn/docs/model-service/API-Inference/intro.md)
+- [API-Inference 使用限制](https://www.model%73cope.cn/docs/model-service/API-Inference/limits.md)
+- [魔粒账户页](https://www.model%73cope.cn/magicube/usage?tab=earn)
+
+## License
+
+MIT

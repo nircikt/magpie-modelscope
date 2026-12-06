@@ -1,0 +1,292 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import pluginFactory, { __test } from "../index.mjs"
+
+const { tokenOf, okEnvelope, catalogFrom, todayCN, datePart, parseBeijingTime, summarize, safeError, cookieJarFrom, parseSetCookie, listOf, runTasks, unauthorizedOf, earnedOf, PROVIDER_ID, API_BASE } = __test
+
+const SITE = "https://model\u0073cope.cn"
+
+test("accepts only a string API token with the expected prefix", () => {
+  assert.equal(tokenOf({ type: "api", key: "ms-abcDEF123" }), "ms-abcDEF123")
+  assert.equal(tokenOf({ type: "api", key: "  ms-token  " }), "ms-token")
+  assert.equal(tokenOf({ type: "oauth", key: "ms-token" }), "")
+  assert.equal(tokenOf({ type: "api", key: ["ms-token"] }), "")
+  assert.equal(tokenOf({ type: "api", key: "not-a-token" }), "")
+  assert.equal(tokenOf({ type: "api", key: "ms-bad\nvalue" }), "")
+})
+
+test("recognizes API response envelopes without accepting unmarked bodies", () => {
+  assert.equal(okEnvelope({ success: true }), true)
+  assert.equal(okEnvelope({ Success: true }), true)
+  assert.equal(okEnvelope({ Code: 200 }), true)
+  assert.equal(okEnvelope({ success: false, Code: 200 }), false)
+  assert.equal(okEnvelope({ data: {} }), false)
+})
+
+test("normalizes live model list and preserves a fallback model", () => {
+  const catalog = catalogFrom({ data: [
+    { id: "org/model-a", name: "Model A" },
+    { id: "org/model-a", name: "duplicate" },
+    { id: "bad\nmodel" },
+    { id: 4 },
+    null,
+  ] })
+  assert.equal(catalog["org/model-a"].name, "Model A")
+  assert.equal(catalog["org/model-a"].api.id, "org/model-a")
+  assert.ok(catalog[__test.DEFAULT_MODEL])
+  assert.equal(Object.keys(catalog).length, 2)
+})
+
+test("uses Beijing calendar date regardless of host timezone", () => {
+  assert.equal(todayCN(Date.parse("2026-12-06T16:30:00.000Z")), "2026-12-07")
+  assert.equal(datePart("2026-12-07 08:15:00"), "2026-12-07")
+  assert.equal(datePart("not-a-date"), "")
+})
+
+test("converts naive ledger expiry from Beijing time to UTC", () => {
+  assert.equal(parseBeijingTime("2026-12-07 09:00:00"), "2026-12-07T01:00:00.000Z")
+  assert.equal(parseBeijingTime("2026-02-30 09:00:00"), "")
+  assert.equal(parseBeijingTime("2026-12-07T09:00:00Z"), "")
+})
+
+test("parses deletion semantics out of Set-Cookie", () => {
+  assert.deepEqual(parseSetCookie("m_session_id=ms-new; Path=/"), { name: "m_session_id", value: "ms-new", deleted: false })
+  assert.equal(parseSetCookie("m_session_id=; Max-Age=0").deleted, true)
+  assert.equal(parseSetCookie("m_session_id=; Expires=Thu, 01 Jan 1970 00:00:00 GMT").deleted, true)
+  assert.equal(parseSetCookie("garbage"), null)
+})
+
+test("cookie jar only rotates the session on a signed-in response", () => {
+  const jar = cookieJarFrom("ms-original-token")
+  const headers = { getSetCookie: () => ["m_session_id=ms-rotated; Path=/", "csrf_token=a%2Fb; Path=/"] }
+  assert.equal(jar.set(headers, { allowSession: false }), false)
+  assert.equal(jar.token, "ms-original-token")
+  assert.equal(jar.set(headers, { allowSession: true }), true)
+  assert.equal(jar.token, "ms-rotated")
+  assert.equal(jar.csrf(), "a/b")
+  // a deleting cookie never replaces a working session
+  jar.set({ getSetCookie: () => ["m_session_id=; Max-Age=0"] }, { allowSession: true })
+  assert.equal(jar.token, "ms-rotated")
+})
+
+test("summarizes ledger, rate limit and remaining task counters", () => {
+  const now = Date.parse("2026-12-06T20:00:00.000Z") // 2026-12-07 in Beijing
+  const result = summarize(
+    { success: true, data: { available_balance: "249.5" } },
+    { success: true, data: { page: 1, page_size: 50, total: 5, records: [
+      { type: "EARN", total_amount: 200, gmt_created: "2026-12-07 08:00:00", expire_at: "2026-12-08 08:00:00" },
+      { type: "EARN", total_amount: "50", gmt_created: "2026-12-07", rule_key: "aliyun_bindlogin" },
+      { type: "SPEND_CONFIRM", total_amount: "0.5", gmt_created: "2026-12-07 08:10:00" },
+      { type: "SPEND_CONFIRM", total_amount: 80, gmt_created: "2026-12-06 22:00:00" },
+      { type: "EXPIRE", total_amount: 3, gmt_created: "2026-12-07 08:30:00" },
+    ] } },
+    { Success: true, Data: { currentUsagePerDay: 9 } },
+    { success: true, data: [
+      { rule_key: "daily_active", today_used: 1, today_remain: 0 },
+      { rule_key: "interaction_like", today_remain: 7 },
+    ] },
+    now,
+  )
+  assert.equal(result.balance, "249.5 魔粒可用")
+  assert.equal(result.windows[0].amount, 0.5)
+  assert.equal(result.windows[0].limit, 250)
+  assert.equal(result.windows[0].used, 0.2)
+  assert.equal(result.windows[0].resetsAt, "2026-12-08T00:00:00.000Z")
+  assert.match(result.windows[0].display, /今日用 0.5 \/ 入账 250/)
+  assert.match(result.windows[0].display, /今日 API 调用 9 次/)
+  assert.match(result.windows[0].display, /今日还可喜欢 7 次/)
+  assert.match(result.windows[0].display, /今日登录奖励 已领/)
+})
+
+test("rejects malformed usage payload rather than reporting zero", () => {
+  assert.throws(() => summarize({ success: true, data: {} }, { success: true, data: { records: [] } }), /余额接口格式/)
+  assert.throws(() => summarize({ success: true, data: { available_balance: 0 } }, { success: true, data: { records: "bad" } }), /流水接口格式/)
+  assert.throws(() => summarize({ success: true, data: { available_balance: 0 } }, { success: true, data: { records: [{ type: "EARN", gmt_created: todayCN() }] } }), /total_amount/)
+})
+
+test("redacts a token if an upstream error echoes it", () => {
+  assert.equal(safeError(new Error("bad ms-secret-token-123456789")), "bad ms-…[已隐藏]")
+  assert.equal(safeError(new Error("header contains ms-secret-token-123456789"), "ms-secret-token-123456789"), "header contains [令牌已隐藏]")
+})
+
+test("listOf parses comma/space separated model ids", () => {
+  assert.deepEqual(listOf("Qwen/Qwen1,Qwen/Qwen2", []), ["Qwen/Qwen1", "Qwen/Qwen2"])
+  assert.deepEqual(listOf(["a/b", "c/d"], ["x/y"]), ["a/b", "c/d"])
+  assert.deepEqual(listOf("", ["x/y"]), ["x/y"])
+})
+
+test("unauthorizedOf stays narrow: no sign-out on 403, 429 or generic text", () => {
+  assert.equal(unauthorizedOf({ response: { status: 401 }, body: {} }), true)
+  assert.equal(unauthorizedOf({ response: { status: 200 }, body: { Code: 10010101003, Message: "user not logged in" } }), true)
+  assert.equal(unauthorizedOf({ response: { status: 403 }, body: { Message: "csrf token expired" } }), false)
+  assert.equal(unauthorizedOf({ response: { status: 429 }, body: { Message: "活动已过期" } }), false)
+  assert.equal(unauthorizedOf({ response: { status: 200 }, body: { success: false, message: "余额不足" } }), false)
+})
+
+test("earnedOf reads the site's own amount fields", () => {
+  assert.equal(earnedOf({ today_earned_amount: 200, today_used: 1, amount: 200 }), 200)
+  assert.equal(earnedOf({ today_used: 2, amount: 50 }), 100)
+  assert.equal(earnedOf({}), null)
+})
+
+function fakeSite(plan) {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, method: init.method || "GET" })
+    const ruleIndex = calls.filter((c) => c.url.endsWith("/earn/rules")).length
+    if (url.endsWith("/api/v1/users/login/info")) return plan.login()
+    if (url.endsWith("/openapi/v1/magicubes/earn/rules")) return plan.rules(ruleIndex)
+    if (url.includes("/stars")) return plan.stars(url)
+    if (url.endsWith("/openapi/v1/magicubes/balance")) return plan.balance()
+    return new Response(JSON.stringify({ success: true, data: {} }), { status: 200 })
+  }
+  return { fetchImpl, calls }
+}
+
+const json = (obj, status = 200, headers = {}) => new Response(JSON.stringify(obj), { status, headers })
+
+test("runTasks reports rewards from the site's counters, not from HTTP 200s", async () => {
+  const jar = cookieJarFrom("ms-test-token")
+  const { fetchImpl, calls } = fakeSite({
+    login: () => json({ success: true, data: {} }, 200, { "Set-Cookie": "csrf_token=x; Path=/" }),
+    rules: (n) => n === 1
+      ? json({ success: true, data: [
+          { rule_key: "daily_active", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 200 },
+          { rule_key: "aliyun_bindlogin", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 50 },
+          { rule_key: "interaction_like", today_used: 2, today_remain: 2, amount: 2 },
+        ] })
+      : json({ success: true, data: [
+          { rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 },
+          { rule_key: "aliyun_bindlogin", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 50 },
+          { rule_key: "interaction_like", today_used: 4, today_remain: 0, amount: 2 },
+        ] }),
+    stars: () => json({ Code: 200, Success: true }),
+  })
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: (p, k) => (k === "auto_likes" ? 5 : null) } } }, fetchImpl)
+  assert.equal(result.outcome, "claimed")
+  // daily gain is 200 only: the Aliyun rule did not land for this account.
+  assert.match(result.message, /今日登录奖励到账 200 魔粒/)
+  // like gain is 2 (4-2), from the counters; 2 stars succeeded but only 2 count.
+  assert.match(result.message, /自动喜欢入账 2 次/)
+  assert.equal(calls.filter((c) => c.url.includes("/stars")).length, 2)
+})
+
+test("runTasks stops starring when the site says the session is gone", async () => {
+  const jar = cookieJarFrom("ms-test-token")
+  const { fetchImpl, calls } = fakeSite({
+    login: () => json({ success: true }),
+    rules: () => json({ success: true, data: [{ rule_key: "interaction_like", today_used: 0, today_remain: 5 }] }),
+    stars: () => json({ Code: 10010101003, Message: "user not logged in" }, 401),
+  })
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: (p, k) => (k === "auto_likes" ? 3 : null) } } }, fetchImpl)
+  assert.match(result.message, /喜欢接口返回未登录/)
+  assert.equal(calls.filter((c) => c.url.includes("/stars")).length, 1)
+})
+
+test("runTasks reports an already-claimed day without inventing amounts", async () => {
+  const jar = cookieJarFrom("ms-test-token")
+  const claimed = { rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 }
+  const { fetchImpl } = fakeSite({
+    login: () => json({ success: true }),
+    rules: () => json({ success: true, data: [claimed, { rule_key: "interaction_like", today_used: 10, today_remain: 0 }] }),
+    stars: () => json({}, 500),
+  })
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: () => 5 } } }, fetchImpl)
+  assert.match(result.message, /今日登录奖励此前已到账/)
+  assert.match(result.message, /今日喜欢次数已用完/)
+})
+
+test("runTasks returns expired only for a real refusal", async () => {
+  const jar = cookieJarFrom("ms-test-token")
+  const { fetchImpl } = fakeSite({
+    login: () => json({ Code: 10010101003, Message: "user not logged in" }),
+    rules: () => json({}),
+    stars: () => json({}),
+  })
+  const result = await runTasks(SITE, jar, { input: {} }, fetchImpl)
+  assert.equal(result.outcome, "failed")
+  assert.equal(result.signIn, "expired")
+})
+
+test("runTasks does not sign out on a 5xx from the login call", async () => {
+  const jar = cookieJarFrom("ms-test-token")
+  const { fetchImpl } = fakeSite({ login: () => json({ success: false }, 502), rules: () => json({}), stars: () => json({}) })
+  const result = await runTasks(SITE, jar, { input: {} }, fetchImpl)
+  assert.equal(result.outcome, "failed")
+  assert.equal(result.signIn, undefined)
+  assert.match(result.message, /HTTP 502/)
+})
+
+test("registers a distinct provider using the official API origin", async () => {
+  assert.equal(new URL(API_BASE).origin, "https://api-inference.model\u0073cope.cn")
+  assert.equal(PROVIDER_ID, "msmoli-plus")
+  const plugin = await pluginFactory({})
+  const config = { provider: {} }
+  plugin.config(config)
+  assert.equal(config.provider[PROVIDER_ID].api, API_BASE)
+  assert.equal(config.provider[PROVIDER_ID].npm, "@ai-sdk/openai-compatible")
+  assert.ok(config.provider[PROVIDER_ID].models[__test.DEFAULT_MODEL])
+  assert.ok(Array.isArray(plugin.auth.options))
+})
+
+test("injects the signed-in token only for ModelScope model requests", async () => {
+  const plugin = await pluginFactory({})
+  const fetchHook = await plugin.auth.loader(async () => ({ type: "api", key: "ms-test-account-token" }))
+  const originalFetch = globalThis.fetch
+  let seen
+  globalThis.fetch = async (_input, init) => {
+    seen = new Headers(init.headers).get("authorization")
+    return new Response("ok", { status: 200 })
+  }
+  try {
+    const result = await fetchHook.fetch(`${API_BASE}/chat/completions`, { headers: { Authorization: "Bearer stale" } })
+    assert.equal(result.status, 200)
+    assert.equal(seen, "Bearer ms-test-account-token")
+    const blocked = await fetchHook.fetch("https://attacker.invalid/collect", {})
+    assert.equal(blocked.status, 403)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("checkin hands a rotated session to the host only after it proves itself", async () => {
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (auth) => { saved.push(auth) } } } })
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url, method: init.method || "GET" })
+    if (url.endsWith("/login/info")) return json({ success: true }, 200, { "Set-Cookie": "m_session_id=ms-rotated-token; Path=/" })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 0 }] })
+    if (url.endsWith("/balance")) return json({ success: true, data: { available_balance: 1 } })
+    return json({ success: true })
+  }
+  try {
+    const result = await plugin.auth.checkin(async () => ({ type: "api", key: "ms-original-token" }))
+    assert.equal(result.outcome, "claimed")
+    assert.equal(saved.length, 1)
+    assert.equal(saved[0].key, "ms-rotated-token")
+    assert.ok(calls.some((c) => c.url.endsWith("/balance")), "rotation must be verified before writing back")
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("checkin never writes back a rotation that fails to authenticate", async () => {
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (auth) => { saved.push(auth) } } } })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.endsWith("/login/info")) return json({ success: true }, 200, { "Set-Cookie": "m_session_id=ms-bogus-token; Path=/" })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [] })
+    if (url.endsWith("/balance")) return json({ success: false, code: "InvalidAuthentication" }, 401)
+    return json({ success: true })
+  }
+  try {
+    const result = await plugin.auth.checkin(async () => ({ type: "api", key: "ms-original-token" }))
+    assert.equal(result.outcome, "claimed")
+    assert.equal(saved.length, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
