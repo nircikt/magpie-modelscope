@@ -1,4 +1,4 @@
-# magpie-plugin-msmoli
+# magpie-msmoli
 
 ModelScope 魔搭魔粒增强插件（Magpie）：模型调用 + 魔粒用量面板 + 每日自动登录与自动喜欢任务。
 
