@@ -37,7 +37,7 @@ magpie plugin login msmoli-plus api
 - 用量钩子实机读数：`余额 263 魔粒 · 今日用 1 / 入账 264 · 今日 API 调用 1 次 · 今日还可喜欢 3 次 · 今日登录奖励 已领`。
   三个数字互相验证：入账 264 = 登录 250（200+50）+ 喜欢 7×2；余额 263 = 264 − 消耗 1；剩余 3 = 上限 10 − 已做 7。
 - 轮换令牌仍可作推理 Bearer：`GET /v1/models` 与 `POST /v1/chat/completions` 均 200（不是两套凭据）。
-- 装进 Magpie 后端到端调用：`msmoli-plus/Qwen/Qwen3.5-35B-A3B` 经本机网关 200（8.3s，`loader` 注入 Bearer 生效）；provider 显示 24/40 个可对话模型（其余为图像等非对话模型，被 Magpie 过滤）。
+- 装进 Magpie 后端到端调用：`msmoli-plus/Qwen/Qwen3.5-35B-A3B` 经本机网关 200（8.3s，`loader` 注入 Bearer 生效）；provider 只暴露 18 个实测可用的模型（2026-12-06 全量探测：目录 40 个 id 中仅 17 个可正常调用，其余为“no provider supported”/无权限/内部模型，GLM-4.7-Flash 为限流非不可用）。
 - 接口（仅凭 `Cookie: m_session_id=<token>`）：
   - 登录发放：`GET /api/v1/users/login/info`（同时下发 `csrf_token`/`csrf_session`）
   - 喜欢：`PUT /api/v1/models/<model>/stars`，头 `X-CSRF-TOKEN = decodeURIComponent(csrf_token)`
