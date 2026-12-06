@@ -25,16 +25,25 @@ test("recognizes API response envelopes without accepting unmarked bodies", () =
 
 test("normalizes live model list and preserves a fallback model", () => {
   const catalog = catalogFrom({ data: [
-    { id: "org/model-a", name: "Model A" },
-    { id: "org/model-a", name: "duplicate" },
+    { id: "Qwen/Qwen3.5-35B-A3B", name: "千问3.5" },
+    { id: "Qwen/Qwen3.5-35B-A3B", name: "duplicate" },
+    { id: "deepseek-ai/DeepSeek-V4.1-Flash-1017", name: "DS" },
+    { id: "org/not-usable", name: "filtered out" },
     { id: "bad\nmodel" },
     { id: 4 },
     null,
   ] })
-  assert.equal(catalog["org/model-a"].name, "Model A")
-  assert.equal(catalog["org/model-a"].api.id, "org/model-a")
+  assert.equal(catalog["Qwen/Qwen3.5-35B-A3B"].name, "千问3.5")
+  assert.equal(catalog["deepseek-ai/DeepSeek-V4.1-Flash-1017"].name, "DS")
+  assert.equal(catalog["org/not-usable"], undefined)
   assert.ok(catalog[__test.DEFAULT_MODEL])
   assert.equal(Object.keys(catalog).length, 2)
+})
+
+test("catalog falls back to the measured live set when every id is filtered", () => {
+  const catalog = catalogFrom({ data: [{ id: "org/only-unusable" }] })
+  assert.ok(Object.keys(catalog).length >= __test.LIVE_MODELS.length - 1)
+  assert.ok(catalog["Qwen/Qwen3.5-35B-A3B"])
 })
 
 test("uses Beijing calendar date regardless of host timezone", () => {

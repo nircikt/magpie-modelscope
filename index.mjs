@@ -26,17 +26,45 @@ const STARS_PATH = "/api/v1/models/{model}/stars"
 // Measured 2026-12-06: the site's business code for "not signed in".
 const NOT_SIGNED_IN_CODE = "10010101003"
 
+// Models measured usable for this account (2026-12-06, minimal chat call 200):
+// the /v1/models catalog lists far more ids than the account can actually
+// reach ("has no provider supported", no-permission 401/403, internal models).
+// The catalog is still fetched live, then intersected with this set; when the
+// catalog is unreachable the set itself is the fallback.
+const LIVE_MODELS = [
+  "deepseek-ai/DeepSeek-V4-Pro-0813",
+  "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "MiniMax/MiniMax-M1-80k",
+  "mistralai/Mistral-Large-Instruct-2407",
+  "opencompass/CompassJudger-1-32B-Instruct",
+  "Qwen/Qwen3.5-122B-A10B",
+  "Qwen/Qwen3.5-27B",
+  "Qwen/Qwen3.5-35B-A3B",
+  "Qwen/Qwen3.5-397B-A17B",
+  "Qwen/Qwen3.8-27B",
+  "Qwen/Qwen3.8-Flash-Next",
+  "Qwen/Qwen4-35B-A3B",
+  "Shanghai_AI_Laboratory/Intern-S2-Preview",
+  "XGenerationLab/XiYanSQL-QwenCoder-32B-2412",
+  "XGenerationLab/XiYanSQL-QwenCoder-32B-2504",
+  "XingChen-AGI/Xing4.1-Preview",
+  "ZhipuAI/GLM-5.2",
+  "ZhipuAI/GLM-4.7-Flash", // 429 during the probe = rate-limited, not unavailable
+]
+const LIVE_MODEL_SET = new Set(LIVE_MODELS)
+if (!LIVE_MODEL_SET.has(DEFAULT_MODEL)) LIVE_MODELS.push(DEFAULT_MODEL)
+
 // Default like targets: models confirmed live on ModelScope API-Inference
 // (measured 2026-12-06 via /v1/models). Unknown or delisted ids are skipped.
 const DEFAULT_LIKE_MODELS = [
   "Qwen/Qwen3.5-35B-A3B",
   "Qwen/Qwen3.8-27B",
-  "deepseek-ai/DeepSeek-V4.1-Flash",
+  "deepseek-ai/DeepSeek-V4.1-Flash-1017",
   "ZhipuAI/GLM-5.2",
-  "MiniMax/MiniMax-M3",
-  "stepfun-ai/Step-3.5-Flash",
-  "moonshotai/Kimi-K3.1-Pro",
-  "Qwen/Qwen2.5-Coder-32B-Instruct",
+  "MiniMax/MiniMax-M1-80k",
+  "Qwen/Qwen3.5-122B-A10B",
+  "Qwen/Qwen4-35B-A3B",
+  "Shanghai_AI_Laboratory/Intern-S2-Preview",
 ]
 
 const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x)
@@ -180,13 +208,21 @@ function modelEntry(id, name = id) {
   }
 }
 
-function catalogFrom(payload) {
+function catalogFrom(payload, liveSet = LIVE_MODEL_SET) {
   const rows = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : []
   const catalog = {}
   for (const row of rows) {
     const id = typeof row?.id === "string" ? row.id.trim() : ""
     if (!id || id.length > 256 || /[\u0000-\u001f\u007f]/.test(id) || catalog[id]) continue
+    // Only expose ids the account can actually reach; everything else in the
+    // catalog is noise ("no provider supported", no-permission models).
+    if (!liveSet.has(id)) continue
     catalog[id] = modelEntry(id, typeof row.name === "string" && row.name.trim() ? row.name.trim() : id)
+  }
+  // The live set itself is the floor: a catalog that lost every usable id
+  // (a rename, a delisting) must not empty the model list.
+  if (!Object.keys(catalog).length) {
+    for (const id of liveSet) catalog[id] = modelEntry(id)
   }
   if (!catalog[DEFAULT_MODEL]) catalog[DEFAULT_MODEL] = modelEntry(DEFAULT_MODEL)
   return catalog
@@ -641,6 +677,6 @@ export const __test = {
   tokenOf, okEnvelope, catalogFrom, todayCN, datePart, parseBeijingTime,
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf,
-  PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS,
+  PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
 }
 export default MsmoliPlusPlugin
