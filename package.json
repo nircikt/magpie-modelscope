@@ -1,6 +1,6 @@
 {
-  "name": "magpie-plugin-msmoli-plus",
-  "version": "0.3.0",
+  "name": "magpie-msmoli",
+  "version": "0.3.1",
   "description": "ModelScope Magicube usage dashboard, human-driven rewards checklist, and OpenAI-compatible model provider for Magpie",
   "type": "module",
   "main": "./index.mjs",

@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3
+// ModelScope Magicube companion for magpie — v0.3.1
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -10,7 +10,7 @@ const PROVIDER_NAME = "ModelScope 魔粒+"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "magpie-plugin-msmoli-plus/0.3 (+https://model\u0073cope.cn)"
+const UA = "magpie-msmoli/0.3.1 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
