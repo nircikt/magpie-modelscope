@@ -1,4 +1,4 @@
-# magpie-msmoli
+# modelscope
 
 ModelScope 魔搭魔粒增强插件（Magpie）：模型调用 + 魔粒用量面板 + 每日自动登录与自动喜欢任务。
 
@@ -18,7 +18,7 @@ ModelScope 魔搭魔粒增强插件（Magpie）：模型调用 + 魔粒用量面
 ## 安装
 
 ```powershell
-magpie plugin add github:nircikt/magpie-msmoli
+magpie plugin add github:nircikt/magpie-modelscope
 magpie plugin login msmoli-plus api
 ```
 
@@ -60,7 +60,7 @@ magpie plugin login msmoli-plus api
 ## 测试
 
 ```powershell
-& 'D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe' --test '.\magpie-msmoli-plus\test\plugin.test.mjs'
+& 'D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe' --test '.\test\plugin.test.mjs'
 ```
 
 17 项单元测试（模拟响应，不发真实请求）；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。

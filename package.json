@@ -1,6 +1,6 @@
 {
-  "name": "magpie-msmoli",
-  "version": "0.3.1",
+  "name": "modelscope",
+  "version": "0.3.2",
   "description": "ModelScope Magicube usage dashboard, human-driven rewards checklist, and OpenAI-compatible model provider for Magpie",
   "type": "module",
   "main": "./index.mjs",
@@ -31,7 +31,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/nircikt/magpie-msmoli.git"
+    "url": "git+https://github.com/nircikt/magpie-modelscope.git"
   },
-  "homepage": "https://github.com/nircikt/magpie-msmoli"
+  "homepage": "https://github.com/nircikt/magpie-modelscope"
 }
