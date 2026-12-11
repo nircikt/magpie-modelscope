@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.11
+// ModelScope Magicube companion for magpie — v0.3.12
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.11 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.12 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -308,15 +308,18 @@ function readStoredAuth() {
   try {
     const file = String(process.env.MODELSCOPE_AUTH_FILE ?? "").trim() || path.join(homedir(), ".config", "magpie", "plugin-auth.json")
     const raw = JSON.parse(readFileSync(file, "utf8"))
-    const valid = (rec) => isRecord(rec) && typeof rec.key === "string" && /^ms-[\x21-\x7e]{8,}$/.test(rec.key)
+    // Same normalization as tokenOf: a pasted key with a trailing newline must
+    // not make the tool hooks report "未登录" while chat and usage work.
+    const valid = (rec) => isRecord(rec) && typeof rec.key === "string" && /^ms-[\x21-\x7e]{8,}$/.test(rec.key.trim())
+    const normalized = (rec) => ({ ...rec, key: rec.key.trim() })
     if (!isRecord(raw)) return null
     for (const [k, v] of Object.entries(raw)) {
-      if ((k === PROVIDER_ID || k.startsWith(`${PROVIDER_ID}#`)) && valid(v)) return v
+      if ((k === PROVIDER_ID || k.startsWith(`${PROVIDER_ID}#`)) && valid(v)) return normalized(v)
     }
     let found = null
     const walk = (o, depth = 0) => {
       if (found || !isRecord(o) || depth > 10) return
-      if (valid(o)) { found = o; return }
+      if (valid(o)) { found = normalized(o); return }
       for (const v of Object.values(o)) walk(v, depth + 1)
     }
     walk(raw)
@@ -490,7 +493,10 @@ const CATALOG_OK_TTL = 10 * 60 * 1000
 const CATALOG_FAIL_TTL = 30 * 1000
 let catalogCache = { at: 0, ok: false, data: null }
 let catalogInflight = null
-function resetCatalogCache() { catalogCache = { at: 0, ok: false, data: null }; catalogInflight = null }
+// Generation counter (see cachedCatalog): a pre-reset request must not revive
+// its result or clear a successor's in-flight slot.
+let catalogEpoch = 0
+function resetCatalogCache() { catalogEpoch++; catalogCache = { at: 0, ok: false, data: null }; catalogInflight = null; likePoolCache = { at: 0, ids: null } }
 
 async function cachedCatalog(fetchImpl = fetch) {
   const now = Date.now()
@@ -500,25 +506,39 @@ async function cachedCatalog(fetchImpl = fetch) {
   if (!catalogCache.ok && catalogCache.data && now - catalogCache.at < CATALOG_FAIL_TTL) {
     throw Object.assign(new Error("ModelScope 模型目录暂不可用（短缓存回退）"), { fallback: catalogCache.data })
   }
-  if (catalogInflight) return catalogInflight
-  catalogInflight = (async () => {
+  if (catalogInflight) {
+    try {
+      return await catalogInflight
+    } catch (error) {
+      // The shared request may have been aborted by ANOTHER caller's signal.
+      // This caller is still live, so it retries on its own rather than
+      // reporting an outage it never experienced.
+      if (!isAbort(error)) throw error
+      return cachedCatalog(fetchImpl)
+    }
+  }
+  // Generation guard: a request started before a reset must neither write into
+  // the fresh cache afterwards nor clear the inflight slot its successor owns.
+  const epoch = catalogEpoch
+  const own = (async () => {
     try {
       const data = await fetchCatalog(fetchImpl)
-      catalogCache = { at: Date.now(), ok: true, data }
+      if (epoch === catalogEpoch) catalogCache = { at: Date.now(), ok: true, data }
       return data
     } catch (error) {
       if (isAbort(error)) throw error
       const data = liveFallback()
-      catalogCache = { at: Date.now(), ok: false, data }
+      if (epoch === catalogEpoch) catalogCache = { at: Date.now(), ok: false, data }
       // Normalize to an Error so the fallback property survives the rejection
       // even if the underlying throw was a non-Error value.
       const err = error instanceof Error ? error : new Error(String(error))
       throw Object.assign(err, { fallback: data })
     } finally {
-      catalogInflight = null
+      if (epoch === catalogEpoch) catalogInflight = null
     }
   })()
-  return catalogInflight
+  catalogInflight = own
+  return own
 }
 
 function liveFallback() {
@@ -631,9 +651,27 @@ function pageData(result) {
   return body.data
 }
 
+// A new transaction inserted between two page reads shifts the window and can
+// repeat a row; counting it twice inflates 今日入账/用额 and the used% the host
+// routes on. Dedupe by transaction id, falling back to the whole row.
+const rowKeyOf = (row) => {
+  const id = row?.id ?? row?.transaction_id ?? row?.serial_no
+  return id !== undefined && id !== null && String(id) !== "" ? `id:${id}` : `row:${JSON.stringify(row)}`
+}
+
 async function readLedger(site, jar, first, fetchImpl) {
   const firstData = pageData(first)
-  const records = [...firstData.records]
+  const seen = new Set()
+  const records = []
+  const take = (rows) => {
+    for (const row of rows) {
+      const key = rowKeyOf(row)
+      if (seen.has(key)) continue
+      seen.add(key)
+      records.push(row)
+    }
+  }
+  take(firstData.records)
   const total = numeric(firstData.total) ? Number(firstData.total) : null
   const advertisedPageSize = numeric(firstData.page_size) ? Number(firstData.page_size) : PAGE_SIZE
   const pageSize = Math.max(1, Math.min(PAGE_SIZE, advertisedPageSize))
@@ -645,7 +683,7 @@ async function readLedger(site, jar, first, fetchImpl) {
     const next = await requestJson(site, jar, `${LEDGER_PATH}?page=${page}&page_size=${pageSize}`, { fetchImpl })
     const nextData = pageData(next)
     if (nextData.records.length === 0) break
-    records.push(...nextData.records)
+    take(nextData.records)
     if (nextData.records.length < pageSize) break
   }
   if (total !== null && records.length < total) partial = true
@@ -693,17 +731,44 @@ async function readRules(site, jar, fetchImpl) {
   return ruleMapOf(result.body)
 }
 
-const validModelId = (m) => /^[A-Za-z0-9][\w.-]+\/[\w.-]+$/.test(m)
+// A model id is `org/name`. Single-character orgs are legal; pure-dot segments
+// are not — `Qwen/..` would normalise the PUT path to a different endpoint.
+const validModelId = (m) => typeof m === "string"
+  && /^[A-Za-z0-9][\w.-]*\/[\w.-]+$/.test(m)
+  && m.split("/").every((s) => s && !/^\.+$/.test(s))
+const modelPath = (m) => m.split("/").map(encodeURIComponent).join("/")
+
+// Like targets must come from the FULL site catalog, not the chat-usable
+// intersection: starring accepts any published model, and a pool of 18 chat
+// ids exhausts after two days and then reports "目标已用完" forever.
+const LIKE_POOL_TTL = 10 * 60 * 1000
+const LIKE_POOL_MAX = 400
+let likePoolCache = { at: 0, ids: null }
+async function likePoolIds(fetchImpl = fetch) {
+  if (likePoolCache.ids && Date.now() - likePoolCache.at < LIKE_POOL_TTL) return likePoolCache.ids
+  const { response, body } = await requestJson(API_BASE, cookieJarFrom(""), "/models", { fetchImpl })
+  if (!response.ok || !Array.isArray(body?.data)) throw new Error("ModelScope 模型目录不可用")
+  const ids = []
+  for (const row of body.data) {
+    const id = typeof row?.id === "string" ? row.id.trim() : ""
+    if (validModelId(id)) ids.push(id)
+    if (ids.length >= LIKE_POOL_MAX) break
+  }
+  likePoolCache = { at: Date.now(), ids }
+  return ids
+}
 
 // likeCandidates builds a fresh-target pool: explicit user override first,
-// otherwise the live catalog union the measured live set, minus everything this
-// account already starred. Live-set ids are preferred (known reachable).
+// otherwise the seeded defaults plus the full live catalog, minus everything
+// this account already starred.
 async function likeCandidates(opts, starred, fetchImpl) {
   const override = listOf(optionOf(opts.input, "like_models", null), null)
   if (override) return override.filter((m) => validModelId(m) && !starred.has(m))
   let catalogIds = []
-  try { catalogIds = Object.keys(await cachedCatalog(fetchImpl)) } catch { catalogIds = [] }
-  const pool = [...new Set([...LIVE_MODELS, ...catalogIds])]
+  try { catalogIds = await likePoolIds(fetchImpl) } catch {
+    try { catalogIds = Object.keys(await cachedCatalog(fetchImpl)) } catch { catalogIds = [] }
+  }
+  const pool = [...new Set([...LIVE_MODELS, ...DEFAULT_LIKE_MODELS, ...catalogIds])]
   return pool.filter((m) => validModelId(m) && !starred.has(m))
 }
 
@@ -712,8 +777,10 @@ async function runTasks(site, jar, opts, fetchImpl) {
   const startToken = jar.token
   const newly = []
   // Baseline BEFORE the login call: login/info itself triggers the daily grant,
-  // so a snapshot taken after it can never show this run's gain.
-  const baseline = (await readRules(site, jar, fetchImpl).catch(() => null)) || new Map()
+  // so a snapshot taken after it can never show this run's gain. A failed read
+  // stays null — substituting an empty Map would report the account's whole
+  // historical grant as this run's gain.
+  const baseline = await readRules(site, jar, fetchImpl).catch(() => null)
   // ① sign-in: login/info both records the daily login and issues csrf cookies.
   let login
   try {
@@ -728,7 +795,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
     return { outcome: "failed", message: `每日登录失败：HTTP ${login.response.status}` }
   }
 
-  const before = (await readRules(site, jar, fetchImpl).catch(() => null)) || baseline
+  const before = (await readRules(site, jar, fetchImpl).catch(() => null)) || baseline || new Map()
 
   // ② auto likes: bounded by the site's remaining count and the option, counted
   //    from the site's own reward counter, paced, and drawing fresh targets so a
@@ -755,9 +822,12 @@ async function runTasks(site, jar, opts, fetchImpl) {
         if (done >= budget || attempts >= limit) break
         if (opts.signal?.aborted) { cancelled = true; break }
         if (attempts > 0) await sleepUnlessAborted(LIKE_PACING_MS, opts.signal)
+        // Pacing may have been cut short by cancellation: firing one more PUT
+        // would both spend a site call and be counted as an "unusable model".
+        if (opts.signal?.aborted) { cancelled = true; break }
         attempts++
         try {
-          let res = await requestJson(site, jar, STARS_PATH.replace("{model}", model), {
+          let res = await requestJson(site, jar, STARS_PATH.replace("{model}", modelPath(model)), {
             method: "PUT", body: {}, fetchImpl, allowSession: true,
           })
           // A 403 here is CSRF/risk control, not a dead model: refresh the csrf
@@ -765,7 +835,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
           if (res.response.status === 403 && !csrfRetried) {
             csrfRetried = true
             await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true }).catch(() => null)
-            res = await requestJson(site, jar, STARS_PATH.replace("{model}", model), {
+            res = await requestJson(site, jar, STARS_PATH.replace("{model}", modelPath(model)), {
               method: "PUT", body: {}, fetchImpl, allowSession: true,
             })
           }
@@ -787,7 +857,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
   const after = (await readRules(site, jar, fetchImpl).catch(() => null)) || null
   // ③ Report only what the site's counters show, against the pre-login baseline.
   const dailyKeys = ["daily_active", "aliyun_bindlogin"]
-  const dailyBefore = dailyKeys.reduce((sum, key) => sum + (earnedOf(baseline.get(key)) ?? 0), 0)
+  const dailyBefore = baseline ? dailyKeys.reduce((sum, key) => sum + (earnedOf(baseline.get(key)) ?? 0), 0) : null
   const dailyAfter = after ? dailyKeys.reduce((sum, key) => sum + (earnedOf(after.get(key)) ?? 0), 0) : null
   const likeAfter = after?.get("interaction_like")
   const likeBeforeUsed = before.get("interaction_like")
@@ -798,7 +868,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
     likeGain = a !== null && b !== null ? Math.max(0, a - b) : null
   }
 
-  if (dailyAfter !== null) {
+  if (dailyAfter !== null && dailyBefore !== null) {
     const gain = Math.max(0, dailyAfter - dailyBefore)
     parts.push(gain > 0 ? `今日登录奖励到账 ${money(gain)} 魔粒` : "今日登录奖励此前已到账")
   } else {
@@ -821,7 +891,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
     if (jar.token !== startToken) markStarred(jar.token, newly)
   }
 
-  return { outcome: "claimed", message: parts.join("；"), rotated: jar.token !== startToken ? jar.token : "" }
+  return { outcome: "claimed", message: [...new Set(parts)].join("；"), rotated: jar.token !== startToken ? jar.token : "" }
 }
 
 // Account display name from login/info (Data.Name), cached per token so the
@@ -925,16 +995,41 @@ async function MsmoliPlusPlugin(input = {}) {
     if (!client?.auth?.set || !token || !/^ms-[\x21-\x7e]{8,}$/.test(token)) return false
     try {
       // Validate on whichever supported site accepts it (a .ai account's rotated
-      // token is not valid on .cn, and vice versa).
-      let ok = false
-      for (const site of SITES) {
-        const { response, body } = await requestJson(site, cookieJarFrom(token), BALANCE_PATH, { fetchImpl: fetch })
-        if (response.ok && okEnvelope(body) && isRecord(body.data) && numeric(body.data.available_balance)) { ok = true; break }
+      // token is not valid on .cn, and vice versa). The validation call can itself
+      // rotate the session again, so follow the jar to its final value instead of
+      // writing back a token the site already replaced.
+      let candidate = token
+      let validated = false
+      let rejected = false
+      for (let hop = 0; hop < 3; hop++) {
+        const jar = cookieJarFrom(candidate)
+        validated = false
+        rejected = false
+        let ok = false
+        for (const site of SITES) {
+          try {
+            const { response, body } = await requestJson(site, jar, BALANCE_PATH, { fetchImpl: fetch, allowSession: true })
+            if (response.ok && okEnvelope(body) && isRecord(body.data) && numeric(body.data.available_balance)) { ok = true; break }
+            // A definitive answer that is neither OK nor transient rejects the
+            // token; 5xx/429/408 and transport failures are inconclusive.
+            if (!(response.status >= 500 || response.status === 429 || response.status === 408)) rejected = true
+          } catch {
+            // Transport failure: inconclusive. The Set-Cookie that produced this
+            // candidate came from a signed-in response, so it stays the best
+            // evidence of the live session.
+          }
+        }
+        if (!ok) break
+        validated = true
+        if (jar.token && jar.token !== candidate) { candidate = jar.token; continue }
+        break
       }
-      if (!ok) return false
+      // Write back when validated, or when every attempt was inconclusive. A
+      // definitive rejection must not displace a token that may still work.
+      if (!validated && rejected) return false
       const auth = await getAuth()
-      if (!auth || auth.type !== "api" || auth.key === token) return false
-      await client.auth.set({ ...auth, key: token })
+      if (!auth || auth.type !== "api" || auth.key === candidate) return false
+      await client.auth.set({ ...auth, key: candidate })
       return true
     } catch {
       return false
@@ -943,14 +1038,23 @@ async function MsmoliPlusPlugin(input = {}) {
 
   const cardActions = input?.magpie?.cardActions === true
   // A rotation performed while this call waited for the lock makes the captured
-  // token stale: re-read the stored credential once the lock is held and switch
-  // to it (serializing on its key) instead of failing both sites with 401.
-  const lockAndRefresh = async (getAuth, token, fn) => withAccountLock(stateKey(token), async () => {
-    let fresh = token
-    try { fresh = tokenOf(await getAuth()) || token } catch {}
-    if (fresh === token) return fn(token)
-    return withAccountLock(stateKey(fresh), () => fn(fresh))
-  })
+  // token stale. Re-read the credential *inside* the innermost lock and hop to
+  // the new key; a single re-read before queueing still races a holder that
+  // rotates again while we wait for that second lock.
+  const lockAndRefresh = async (getAuth, token, fn) => {
+    let current = token
+    for (let hop = 0; hop < 4; hop++) {
+      const step = await withAccountLock(stateKey(current), async () => {
+        let fresh = current
+        try { fresh = tokenOf(await getAuth()) || current } catch {}
+        if (fresh !== current) return { hop: fresh }
+        return { value: await fn(fresh) }
+      })
+      if (!step.hop) return step.value
+      current = step.hop
+    }
+    throw new Error("账号会话连续轮换，请稍后重试")
+  }
   // Tool hooks get a 55s ctx.abort; merge it with the request's own 10s timeout
   // instead of replacing it, so a hung site read still gives up on schedule.
   const toolFetch = (signal) => (url, init = {}) => {
@@ -966,22 +1070,27 @@ async function MsmoliPlusPlugin(input = {}) {
       const jar = cookieJarFrom(token)
       try {
         const result = await runTasks(site, jar, { input, signal }, fetchImpl)
-        // Only the last site's refusal means the token is really dead: .cn rejects
-        // a .ai account's token, so signing out on the first refusal would kill a
+        // A rotation that landed before a later step failed is still the best
+        // evidence of the live session; keep it even on a failed answer.
+        if (jar.token && jar.token !== token) await persistRotation(getAuth, jar.token)
+        // Only the last site's refusal ends the loop: .cn rejects a .ai
+        // account's token, so stopping at the first refusal would kill a
         // working account.
         if (result.outcome === "failed" && site !== SITES.at(-1)) {
-          failures.push(Object.assign(new Error(result.message), result.signIn ? { signIn: result.signIn } : {}))
+          failures.push(new Error(result.message))
           continue
         }
-        const rotated = jar.token
-        if (rotated && rotated !== token) await persistRotation(getAuth, rotated)
-        const { rotated: _r, ...answer } = result
+        // auth.checkin's contract carries no signIn field — expiry is reported
+        // by auth.usage, which requires BOTH sites to refuse. Forwarding it here
+        // would sign out a healthy account whose other site merely had an outage.
+        const { rotated: _r, signIn: _s, ...answer } = result
         return answer
       } catch (error) {
+        if (jar.token && jar.token !== token) await persistRotation(getAuth, jar.token).catch(() => {})
         failures.push(error)
       }
     }
-    return { outcome: "failed", message: failures.map((e) => safeError(e, token)).join("；").slice(0, 220) }
+    return { outcome: "failed", message: [...new Set(failures.map((e) => safeError(e, token)))].join("；").slice(0, 220) }
   }
 
   return {
@@ -1073,13 +1182,6 @@ async function MsmoliPlusPlugin(input = {}) {
             }
             clearTimeout(ttfbTimer)
             callerSignal?.removeEventListener("abort", linkAbort)
-            // Upstream 429 carries no Retry-After (measured 2026-12-11); the
-            // gateway needs one to back off instead of hammering a spent account.
-            if (response.status === 429 && !response.headers.get("retry-after")) {
-              const h = new Headers(response.headers)
-              h.set("retry-after", "30")
-              return new Response(response.body, { status: response.status, statusText: response.statusText, headers: h })
-            }
             const ct = response.headers.get("content-type") || ""
             const isSSE = ct.includes("text/event-stream") && response.body
             let body = response.body
@@ -1092,6 +1194,14 @@ async function MsmoliPlusPlugin(input = {}) {
             if (body && callerSignal) {
               const detach = () => callerSignal.removeEventListener("abort", linkAbort)
               body = cancellableBody(body, callerSignal, detach)
+            }
+            // Upstream 429 carries no Retry-After (measured 2026-12-11); the
+            // gateway needs one to back off. Injected AFTER the body guards so a
+            // stalling 429 body is still watched and still cancellable.
+            if (response.status === 429 && !response.headers.get("retry-after")) {
+              const h = new Headers(response.headers)
+              h.set("retry-after", "30")
+              return new Response(body, { status: response.status, statusText: response.statusText, headers: h })
             }
             if (isSSE) return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
             if (body !== response.body) return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
@@ -1137,7 +1247,10 @@ async function MsmoliPlusPlugin(input = {}) {
     provider: {
       id: PROVIDER_ID,
       async models(_provider, { auth } = {}) {
-        if (auth && !tokenOf(auth)) return { [DEFAULT_MODEL]: modelEntry(DEFAULT_MODEL) }
+        // The public catalog is public, so an invalid stored key must
+        // not shrink the answer to one model — and a fallback always carries the
+        // fell-back marker, or the host caches the floor as a live success.
+        if (auth && !tokenOf(auth)) return Object.assign(liveFallback(), { [FELL_BACK]: true })
         try {
           return await cachedCatalog()
         } catch (error) {
@@ -1212,7 +1325,7 @@ export const __test = {
   tokenOf, okEnvelope, duplicateOf, catalogFrom, todayCN, datePart, parseBeijingTime,
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
-  readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId,
+  readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId, modelPath, likePoolIds,
   idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
   REASONING_MODELS, CONTEXT_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,

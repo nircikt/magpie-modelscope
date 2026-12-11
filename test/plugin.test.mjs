@@ -114,8 +114,8 @@ test("rejects malformed usage payload rather than reporting zero", () => {
 })
 
 test("redacts a token if an upstream error echoes it", () => {
-  assert.equal(safeError(new Error("bad ms-secret-token-123456789")), "bad ms-…[已隐藏]")
-  assert.equal(safeError(new Error("header contains ms-secret-token-123456789"), "ms-secret-token-123456789"), "header contains [令牌已隐藏]")
+  assert.equal(safeError(new Error(("bad ms-" + "secret-token-123456789"))), "bad ms-…[已隐藏]")
+  assert.equal(safeError(new Error(("header contains ms-" + "secret-token-123456789")), ("ms-" + "secret-token-123456789")), "header contains [令牌已隐藏]")
 })
 
 test("listOf parses comma/space separated model ids", () => {
@@ -249,7 +249,7 @@ test("registers a distinct provider using the official API origin", async () => 
 
 test("injects the signed-in token only for ModelScope model requests", async () => {
   const plugin = await pluginFactory({})
-  const fetchHook = await plugin.auth.loader(async () => ({ type: "api", key: "ms-test-account-token" }))
+  const fetchHook = await plugin.auth.loader(async () => ({ type: "api", key: ("ms-" + "test-account-token") }))
   const originalFetch = globalThis.fetch
   let seen
   globalThis.fetch = async (_input, init) => {
@@ -259,7 +259,7 @@ test("injects the signed-in token only for ModelScope model requests", async () 
   try {
     const result = await fetchHook.fetch(`${API_BASE}/chat/completions`, { headers: { Authorization: "Bearer stale" } })
     assert.equal(result.status, 200)
-    assert.equal(seen, "Bearer ms-test-account-token")
+    assert.equal(seen, ("Bearer ms-" + "test-account-token"))
     const blocked = await fetchHook.fetch("https://attacker.invalid/collect", {})
     assert.equal(blocked.status, 403)
   } finally {
@@ -591,7 +591,7 @@ test("readSiteData surfaces the account name as user", async () => {
   const orig = globalThis.fetch
   globalThis.fetch = siteMock("catnir")
   try {
-    const data = await readSiteData("ms-user-naming-token")
+    const data = await readSiteData(("ms-" + "user-naming-token"))
     assert.equal(data.user, "catnir")
     assert.ok(data.windows || data.balance !== undefined)
   } finally { globalThis.fetch = orig }
@@ -623,7 +623,7 @@ test("modelscope_models tool lists live models with context", async () => {
 })
 
 test("modelscope_status tool returns balance and account name", async () => {
-  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": { type: "api", key: "ms-status-tool-token" } }), "utf8")
+  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": { type: "api", key: ("ms-" + "status-tool-token") } }), "utf8")
   const prev = process.env.MODELSCOPE_AUTH_FILE
   process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
   const orig = globalThis.fetch
@@ -649,7 +649,7 @@ test("modelscope_status tool throws when not logged in", async () => {
 })
 
 test("modelscope_checkin tool runs the sign-in core and threads abort", async () => {
-  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": { type: "api", key: "ms-checkin-tool-token" } }), "utf8")
+  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": { type: "api", key: ("ms-" + "checkin-tool-token") } }), "utf8")
   const prev = process.env.MODELSCOPE_AUTH_FILE
   process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
   const orig = globalThis.fetch
@@ -1097,6 +1097,262 @@ test("status tool writes a rotation back before releasing the account lock", asy
     if (prevFile === undefined) delete process.env.MODELSCOPE_AUTH_FILE
     else process.env.MODELSCOPE_AUTH_FILE = prevFile
   }
+})
+
+// ── Round 8 regressions: pool width, contract, ledger dedupe, lock hops ──
+const T8 = __test
+const R8_TOKEN = "ms-" + "round-eight-fixture"
+const r8json = (v, status = 200, headers = {}) => new Response(JSON.stringify(v), { status, headers })
+const r8day = (offset = 0) => new Date(Date.now() + 8 * 3600e3 + offset).toISOString().slice(0, 10)
+
+test("like targets are drawn from the full catalog, not the 18-model chat set", async () => {
+  const orig = globalThis.fetch
+  const rows = Array.from({ length: 300 }, (_, i) => ({ id: `org${i}/model${i}` }))
+  rows.push({ id: T8.DEFAULT_MODEL })
+  globalThis.fetch = async () => r8json({ data: rows })
+  try {
+    T8.resetCatalogCache()
+    const pool = await T8.likeCandidates({ input: {} }, new Set(), globalThis.fetch)
+    assert.ok(pool.length > 100, `pool ${pool.length} must exceed the chat set`)
+    assert.ok(pool.some((m) => !T8.LIVE_MODEL_SET.has(m)), "pool must include non-chat models")
+    const exhausted = await T8.likeCandidates({ input: {} }, new Set(T8.LIVE_MODELS), globalThis.fetch)
+    assert.ok(exhausted.length > 0, "starring every chat model must not exhaust the pool")
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("a dot-dot model id is rejected and real ids are path-encoded", async () => {
+  assert.equal(T8.validModelId("Qwen/.."), false)
+  assert.equal(T8.validModelId("a/b"), true)
+  assert.equal(T8.validModelId("Qwen/Qwen3.5-35B-A3B"), true)
+  assert.equal(new URL("https://modelscope.cn/api/v1/models/Qwen/../stars").pathname.includes("/models/stars"), true)
+  assert.equal(T8.modelPath("Qwen/Qwen3.5-35B-A3B"), "Qwen/Qwen3.5-35B-A3B")
+})
+
+test("ledger pagination dedupes a row repeated across a page boundary", async () => {
+  const orig = globalThis.fetch
+  const mk = (id) => ({ id, type: "EARN", total_amount: 1, gmt_created: `${r8day()} 10:00:00` })
+  const page1 = Array.from({ length: 50 }, (_, i) => mk(i + 1))
+  const page2 = [mk(50), ...Array.from({ length: 9 }, (_, i) => mk(51 + i))]
+  globalThis.fetch = async (url) => {
+    if (url.includes("/balance")) return r8json({ success: true, data: { available_balance: 100 } })
+    return r8json({ success: true, data: { records: url.includes("page=2") ? page2 : page1, total: 59, page_size: 50 } })
+  }
+  try {
+    const data = await T8.readSiteData(R8_TOKEN)
+    assert.equal(data.windows[0].limit, 59, "a row repeated across the boundary must count once")
+  } finally { globalThis.fetch = orig }
+})
+
+test("a failed baseline read cannot report the whole historical grant as today's gain", async () => {
+  const orig = globalThis.fetch
+  let rulesCalls = 0
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) {
+      rulesCalls++
+      if (rulesCalls === 1) return new Response("x", { status: 500 })
+      return r8json({ success: true, data: [{ rule_key: "daily_active", today_earned_amount: 250, today_remain: 0 }, { rule_key: "interaction_like", today_remain: 0, today_used: 0 }] })
+    }
+    return r8json({ success: true })
+  }
+  try {
+    const r = await T8.runTasks(SITE, T8.cookieJarFrom(R8_TOKEN), { input: {} }, globalThis.fetch)
+    assert.ok(!/到账 250/.test(r.message), r.message)
+    assert.ok(/官网发放记录/.test(r.message), r.message)
+    const parts = r.message.split("；")
+    assert.equal(parts.length, new Set(parts).size, `duplicate messages: ${r.message}`)
+  } finally { globalThis.fetch = orig }
+})
+
+test("auth.checkin never answers the contract's forbidden signIn field", async () => {
+  const orig = globalThis.fetch
+  const plugin = await pluginFactory({})
+  globalThis.fetch = async () => r8json({ Code: "10010101003", Message: "user not logged in" }, 401)
+  try {
+    const r = await plugin.auth.checkin(async () => ({ type: "api", key: R8_TOKEN }))
+    assert.equal(r.outcome, "failed")
+    assert.deepEqual(Object.keys(r).sort(), ["message", "outcome"])
+  } finally { globalThis.fetch = orig }
+})
+
+test("cancellation during like pacing spends no extra call and is not a skipped model", async () => {
+  const orig = globalThis.fetch
+  const ctrl = new AbortController()
+  let puts = 0
+  globalThis.fetch = async (url, init = {}) => {
+    if (init.method === "PUT") { puts++; return r8json({ success: true }) }
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 5, today_used: 0, amount: 2 }] })
+    return r8json({ success: true })
+  }
+  try {
+    setTimeout(() => ctrl.abort(), 150)
+    const r = await T8.runTasks(SITE, T8.cookieJarFrom(R8_TOKEN), { input: {}, signal: ctrl.signal }, globalThis.fetch)
+    assert.ok(/已被取消/.test(r.message), r.message)
+    assert.ok(!/跳过 1 个不可用模型/.test(r.message), r.message)
+    assert.ok(puts <= 1, `cancelled run made ${puts} PUTs`)
+  } finally { globalThis.fetch = orig }
+})
+
+test("a stored key with trailing whitespace is still a usable credential", () => {
+  const file = nodePath.join(STATE_TMP, "plugin-auth-r8.json")
+  writeFileSync(file, JSON.stringify({ "msmoli-plus": { type: "api", key: `${R8_TOKEN}\n` } }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = file
+  try {
+    assert.equal(T8.readStoredToken(), R8_TOKEN)
+    assert.equal(T8.tokenOf(T8.readStoredAuth()), R8_TOKEN)
+  } finally {
+    if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE
+    else process.env.MODELSCOPE_AUTH_FILE = prev
+  }
+})
+
+test("rotation writeback follows a session the validation call rotated again", async () => {
+  const A = "ms-" + "r8-hop-aaaa", B = "ms-" + "r8-hop-bbbb", C = "ms-" + "r8-hop-cccc"
+  let valid = A, stored = A
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { stored = a.key } } } })
+  const orig = globalThis.fetch
+  const tokOf = (init) => (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = tokOf(init)
+    if (url.includes("/balance")) {
+      if (tok !== valid) return r8json({ Code: "10010101003", Message: "user not logged in" }, 401)
+      const next = tok === A ? B : tok === B ? C : null
+      if (next) valid = next
+      return r8json({ success: true, data: { available_balance: 1 } }, 200, next ? { "Set-Cookie": `m_session_id=${next}; Path=/` } : {})
+    }
+    if (url.includes("/transactions")) return r8json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    return r8json({ success: true })
+  }
+  try {
+    await plugin.auth.usage(async () => ({ type: "api", key: stored }))
+    assert.equal(stored, C, "the writeback must keep the session the site still accepts")
+    const again = await plugin.auth.usage(async () => ({ type: "api", key: stored }))
+    assert.ok(!again.error, JSON.stringify(again).slice(0, 120))
+  } finally { globalThis.fetch = orig }
+})
+
+test("an inconclusive validation keeps the rotation that already happened", async () => {
+  const A = "ms-" + "r8-neterr-aaaa", B = "ms-" + "r8-neterr-bbbb"
+  let valid = A, stored = A, hits = 0, bFailed = 0
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { stored = a.key } } } })
+  const orig = globalThis.fetch
+  const tokOf = (init) => (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = tokOf(init)
+    if (url.includes("/balance")) {
+      hits++
+      if (tok === A && hits === 1) { valid = B; return r8json({ success: true, data: { available_balance: 1 } }, 200, { "Set-Cookie": `m_session_id=${B}; Path=/` }) }
+      // The validation request for B hits a transport failure once; the site
+      // itself keeps accepting B afterwards.
+      if (tok === B && ++bFailed === 1) throw new Error("network down")
+      if (tok === valid) return r8json({ success: true, data: { available_balance: 1 } })
+      return r8json({ Code: "10010101003", Message: "user not logged in" }, 401)
+    }
+    if (url.includes("/transactions")) return r8json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    return r8json({ success: true })
+  }
+  try {
+    const first = await plugin.auth.usage(async () => ({ type: "api", key: stored }))
+    assert.ok(!first.error, "the read itself succeeded")
+    assert.equal(stored, B, "a transport failure must not discard the rotation")
+    const second = await plugin.auth.usage(async () => ({ type: "api", key: stored }))
+    assert.ok(!second.error, JSON.stringify(second).slice(0, 120))
+  } finally { globalThis.fetch = orig }
+})
+
+test("a 429 body still honours the idle watchdog and caller cancellation", async () => {
+  const hook = await pluginFactory({}).then((p) => p.auth.loader(async () => ({ type: "api", key: R8_TOKEN })))
+  const orig = globalThis.fetch
+  const ctrl = new AbortController()
+  let upstreamCancelled = false
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    pull() { return new Promise(() => {}) },
+    cancel() { upstreamCancelled = true },
+  }), { status: 429, headers: { "content-type": "application/json" } })
+  try {
+    const r = await hook.fetch(`${API_BASE}/chat/completions`, { signal: ctrl.signal })
+    assert.equal(r.status, 429)
+    assert.equal(r.headers.get("retry-after"), "30")
+    const reader = r.body.getReader()
+    const pending = reader.read()
+    ctrl.abort()
+    await assert.rejects(() => pending, { name: "AbortError" })
+    assert.equal(upstreamCancelled, true, "the upstream reader must be cancelled")
+  } finally { globalThis.fetch = orig }
+})
+
+test("an invalid stored key still lists the full catalog and marks the fallback", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error("catalog down") }
+  try {
+    const plugin = await pluginFactory({})
+    T8.resetCatalogCache()
+    const models = await plugin.provider.models(null, { auth: { type: "api", key: "not-a-token" } })
+    assert.ok(Object.keys(models).length > 1, "invalid key must not shrink the catalog to one model")
+    assert.equal(models[T8.FELL_BACK], true, "a fallback must carry the fell-back marker")
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("a reset during an in-flight catalog fetch cannot poison the fresh cache", async () => {
+  const orig = globalThis.fetch
+  let release
+  const gate = new Promise((r) => { release = r })
+  let served = 0
+  globalThis.fetch = async () => { served++; await gate; return r8json({ data: [{ id: "ZhipuAI/GLM-4.7-Flash" }] }) }
+  try {
+    T8.resetCatalogCache()
+    const stale = T8.cachedCatalog().catch(() => null)
+    T8.resetCatalogCache()
+    let freshCalls = 0
+    globalThis.fetch = async () => { freshCalls++; return r8json({ data: [{ id: T8.DEFAULT_MODEL }] }) }
+    const fresh = await T8.cachedCatalog()
+    assert.ok(fresh[T8.DEFAULT_MODEL], "the post-reset read must serve its own result")
+    assert.equal(freshCalls, 1)
+    release()
+    await stale
+    const after = await T8.cachedCatalog()
+    assert.ok(!after["ZhipuAI/GLM-4.7-Flash"], "the pre-reset response must not become the cache")
+    assert.equal(served, 1)
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("one caller's cancellation does not fail another caller's catalog read", async () => {
+  const orig = globalThis.fetch
+  let goodCalls = 0
+  globalThis.fetch = async () => { goodCalls++; return r8json({ data: [{ id: T8.DEFAULT_MODEL }] }) }
+  const cancelledImpl = async () => { throw Object.assign(new Error("请求已取消"), { name: "AbortError" }) }
+  try {
+    T8.resetCatalogCache()
+    // The cancelled caller owns the shared in-flight request; the live caller
+    // joins it and must retry on its own instead of inheriting the abort.
+    const victim = T8.cachedCatalog(cancelledImpl).catch((e) => e)
+    const innocent = T8.cachedCatalog().catch((e) => e)
+    const [a, b] = await Promise.all([victim, innocent])
+    assert.equal(a?.name, "AbortError")
+    assert.ok(!(b instanceof Error), `live caller got ${b?.name}: ${b?.message}`)
+    assert.ok(b[T8.DEFAULT_MODEL], "live caller must get a real catalog")
+    assert.ok(goodCalls >= 1)
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("validation must reject the final token even if an earlier hop succeeded", async () => {
+  const A = "ms-" + "r8-last-aaaa", B = "ms-" + "r8-last-bbbb", C = "ms-" + "r8-last-cccc"
+  let stored = A
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { stored = a.key } } } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1]
+    if (url.includes("/balance")) {
+      if (tok === C) return r8json({ Code: "10010101003", Message: "user not logged in" }, 401)
+      return r8json({ success: true, data: { available_balance: 1 } }, 200, { "Set-Cookie": `m_session_id=${tok === A ? B : C}; Path=/` })
+    }
+    if (url.includes("/transactions")) return r8json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    return r8json({ success: true })
+  }
+  try {
+    await plugin.auth.usage(async () => ({ type: "api", key: stored }))
+    assert.equal(stored, A, "a refused final hop must not be saved")
+  } finally { globalThis.fetch = orig }
 })
 
 test("cleanup temp state dir", () => {

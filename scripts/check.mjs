@@ -15,6 +15,11 @@ const plugin = await factory({})
 
 console.log("contract:")
 ok("single default factory export", typeof factory === "function")
+// Exactly one function export: a second named function export is read by magpie
+// as another plugin entry point.
+const fnExports = Object.entries(mod).filter(([, v]) => typeof v === "function").map(([k]) => k)
+ok("no extra function export besides default", fnExports.length === 0 || (fnExports.length === 1 && fnExports[0] === "default"))
+ok("fell-back marker is the shared global Symbol", T.FELL_BACK === Symbol.for("magpie.fellBack"))
 ok("config is function", typeof plugin.config === "function")
 ok("auth.loader is function", typeof plugin.auth?.loader === "function")
 ok("auth.usage is function", typeof plugin.auth?.usage === "function")
@@ -73,17 +78,28 @@ ok("icon present", typeof pkg.magpie?.icon === "string" && pkg.magpie.icon.lengt
 ok("version semver", /^\d+\.\d+\.\d+$/.test(pkg.version))
 
 console.log("source hygiene:")
-const shipped = ["index.mjs", "package.json", "README.md", "tasks.html"]
-let leak = false, localPath = false
-for (const f of shipped) {
+// Scan every file the manifest actually ships, not just the four headlines:
+// test/ and scripts/ go out too, and a token pasted there leaks just as well.
+const shipped = [...new Set(["index.mjs", "package.json", "README.md", "tasks.html", ...(pkg.files || [])])]
+const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+  const p = path.join(dir, e.name)
+  if (e.isDirectory()) return e.name === "node_modules" || e.name === ".git" ? [] : walk(p)
+  return /\.(mjs|js|json|md|html|svg|txt)$/.test(e.name) ? [p] : []
+})
+const targets = [...new Set(shipped.flatMap((f) => {
   const p = path.join(root, f)
+  try { return statSync(p).isDirectory() ? walk(p) : [p] } catch { return [] }
+}))]
+let leak = false, localPath = false
+for (const p of targets) {
   if (!statSync(p).isFile()) continue
   const text = readFileSync(p, "utf8")
-  if (/ms-[A-Za-z0-9._-]{16,}/.test(text)) leak = true
-  if (/C:\\Users|D:\\DSH|\/Users\/c/.test(text)) localPath = true
+  if (/ms-[A-Za-z0-9._-]{16,}/.test(text)) { leak = true; console.log("    token literal in", path.relative(root, p)) }
+  if (/C:\\Users|D:\\DSH|\/Users\/c/.test(text)) { localPath = true; console.log("    local path in", path.relative(root, p)) }
 }
 ok("no real token literal in shipped source", !leak)
 ok("no local machine path in shipped source", !localPath)
+ok("hygiene scan covers the whole files whitelist", targets.length >= 4)
 
 console.log(`\ncheck: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
