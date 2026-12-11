@@ -51,6 +51,7 @@ console.log("model capabilities:")
 ok("measured context filled", T.modelEntry("Qwen/Qwen3.8-27B").limit.context === 262144)
 ok("unknown context stays 0 (no guess)", T.modelEntry("unknown/Model").limit.context === 0)
 ok("five-class capability booleans", typeof T.modelEntry(T.DEFAULT_MODEL).capabilities.input.image === "boolean")
+ok("both top-level tool spellings (dynamic toolcall / static tool_call)", T.modelEntry(T.DEFAULT_MODEL).toolcall === true && T.modelEntry(T.DEFAULT_MODEL).tool_call === true)
 
 console.log("tool hooks:")
 ok("tool object present", !!plugin.tool && typeof plugin.tool === "object")

@@ -667,6 +667,65 @@ test("modelscope_checkin tool runs the sign-in core and threads abort", async ()
   }
 })
 
+// ── v0.3.7 regression: dedupe survives rotation, tool spellings, full auth record ──
+const { readStoredAuth } = __test
+
+test("modelEntry declares both top-level tool spellings and attachment", () => {
+  const e = modelEntry("Qwen/Qwen3.8-27B")
+  assert.equal(e.toolcall, true)
+  assert.equal(e.tool_call, true)
+  assert.equal(e.attachment, false)
+  assert.equal(e.capabilities.toolcall, true)
+})
+
+test("readStoredAuth returns the whole record so rotation merges without field loss", () => {
+  const key = "ms-" + "authrecord123"
+  writeFileSync(AUTH_TMP, JSON.stringify({
+    "msmoli-plus": { type: "api", key, label: "catnir", extra: 1 },
+  }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
+  try {
+    const rec = readStoredAuth()
+    assert.equal(rec.key, key)
+    assert.equal(rec.label, "catnir")
+    assert.equal(rec.extra, 1)
+    assert.equal(readStoredToken(), key)
+  } finally { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
+})
+
+test("starred dedupe memory survives a mid-run session rotation", async () => {
+  resetCatalogCache()
+  const startTok = "ms-" + "rotatestart1"
+  const newTok = "ms-" + "rotatenew9"
+  let putCount = 0
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (url.endsWith("/users/login/info")) {
+      const h = new Headers({ "content-type": "application/json" })
+      h.append("set-cookie", `m_session_id=${newTok}; Path=/`)
+      return new Response(JSON.stringify({ success: true, Data: { Name: "catnir" } }), { status: 200, headers: h })
+    }
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [
+      { rule_key: "interaction_like", today_remain: 5, today_used: putCount, amount: 2 },
+      { rule_key: "daily_active", today_remain: 0, today_earned_amount: 10 },
+    ] })
+    if (url.includes("/stars") && init?.method === "PUT") { putCount++; return json({ Code: 200, Success: true }) }
+    if (url.endsWith("/models")) return json({ data: [{ id: "Qwen/Qwen3.8-27B" }] })
+    return json({ success: true, data: {} })
+  }
+  try {
+    const jar = cookieJarFrom(startTok)
+    const opts = { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : null) } } }
+    const result = await runTasks(SITE, jar, opts, globalThis.fetch)
+    assert.equal(result.outcome, "claimed")
+    assert.equal(result.rotated, newTok, "session must have rotated")
+    const starredModel = __test.LIVE_MODELS[0]
+    assert.ok(readStarred(startTok).has(starredModel), "dedupe kept under the starting token")
+    assert.ok(readStarred(newTok).has(starredModel), "dedupe also kept under the rotated token (next run finds it)")
+  } finally { globalThis.fetch = orig; resetCatalogCache() }
+})
+
 test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)

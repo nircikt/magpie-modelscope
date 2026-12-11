@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.6
+// ModelScope Magicube companion for magpie — v0.3.7
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.6 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.7 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -231,28 +231,33 @@ function markStarred(token, ids) {
   }
 }
 
-// Read this plugin's own stored ms- token for tool hooks (no separate login).
+// Read this plugin's own stored auth record for tool hooks (no separate login).
 // Prefers the msmoli-plus account entry; falls back to any ms- key in the file.
-function readStoredToken() {
+// Returning the whole record (not just the key) lets a rotated token be merged
+// back without dropping the other fields the host stored on the account.
+function readStoredAuth() {
   try {
     const file = String(process.env.MODELSCOPE_AUTH_FILE ?? "").trim() || path.join(homedir(), ".config", "magpie", "plugin-auth.json")
     const raw = JSON.parse(readFileSync(file, "utf8"))
-    const pick = (rec) => (rec && typeof rec.key === "string" && /^ms-[\x21-\x7e]{8,}$/.test(rec.key)) ? rec.key : ""
-    if (!isRecord(raw)) return ""
+    const valid = (rec) => isRecord(rec) && typeof rec.key === "string" && /^ms-[\x21-\x7e]{8,}$/.test(rec.key)
+    if (!isRecord(raw)) return null
     for (const [k, v] of Object.entries(raw)) {
-      if (k === PROVIDER_ID || k.startsWith(`${PROVIDER_ID}#`)) { const t = pick(v); if (t) return t }
+      if ((k === PROVIDER_ID || k.startsWith(`${PROVIDER_ID}#`)) && valid(v)) return v
     }
-    let found = ""
+    let found = null
     const walk = (o) => {
       if (found || !isRecord(o)) return
-      const t = pick(o); if (t) { found = t; return }
+      if (valid(o)) { found = o; return }
       for (const v of Object.values(o)) walk(v)
     }
     walk(raw)
     return found
   } catch {
-    return ""
+    return null
   }
+}
+function readStoredToken() {
+  return readStoredAuth()?.key ?? ""
 }
 
 // ── Set-Cookie ─────────────────────────────────────────────────────────
@@ -359,6 +364,11 @@ function modelEntry(id, name = id) {
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit: { context: CONTEXT_MAP[id] ?? 0, output: 0 },
     modalities: { input: ["text"], output: ["text"] },
+    // Both spellings at top level: the dynamic catalog reads `toolcall`, the
+    // static config reads `tool_call`; omitting either silently disables tools.
+    toolcall: true,
+    tool_call: true,
+    attachment: false,
     capabilities: {
       temperature: true,
       reasoning,
@@ -615,6 +625,7 @@ async function likeCandidates(opts, starred, fetchImpl) {
 async function runTasks(site, jar, opts, fetchImpl) {
   const parts = []
   const startToken = jar.token
+  const newly = []
   // Baseline BEFORE the login call: login/info itself triggers the daily grant,
   // so a snapshot taken after it can never show this run's gain.
   const baseline = (await readRules(site, jar, fetchImpl).catch(() => null)) || new Map()
@@ -652,7 +663,6 @@ async function runTasks(site, jar, opts, fetchImpl) {
       const starred = readStarred(startToken)
       const candidates = await likeCandidates(opts, starred, fetchImpl)
       const limit = Math.min(MAX_LIKE_ATTEMPTS, budget + 8)
-      const newly = []
       let done = 0
       let csrfRetried = false
       for (const model of candidates) {
@@ -683,7 +693,6 @@ async function runTasks(site, jar, opts, fetchImpl) {
           skipped++
         }
       }
-      markStarred(startToken, newly)
       if (!candidates.length) parts.push("可用喜欢目标已用完（可在选项里补充 like_models）")
     }
   }
@@ -715,6 +724,14 @@ async function runTasks(site, jar, opts, fetchImpl) {
     else parts.push("今日喜欢次数已用完")
   }
   if (skipped > 0) parts.push(`跳过 ${skipped} 个不可用模型`)
+
+  // Persist the dedupe memory under BOTH the starting token and the final
+  // (possibly rotated) token: the host keeps whichever token survives, and the
+  // next run must find these targets regardless of whether rotation was kept.
+  if (newly.length) {
+    markStarred(startToken, newly)
+    if (jar.token !== startToken) markStarred(jar.token, newly)
+  }
 
   return { outcome: "claimed", message: parts.join("；"), rotated: jar.token !== startToken ? jar.token : "" }
 }
@@ -984,12 +1001,13 @@ async function MsmoliPlusPlugin(input = {}) {
         description: "查询 ModelScope 魔粒余额、今日收支与喜欢/签到任务剩余次数。",
         args: { type: "object", properties: {}, additionalProperties: false },
         async execute(_args, ctx = {}) {
-          const token = readStoredToken()
+          const auth = readStoredAuth()
+          const token = auth?.key ?? ""
           if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
           const sigFetch = ctx.abort ? (u, i) => fetch(u, { ...i, signal: ctx.abort }) : fetch
           const data = await withAccountLock(stateKey(token), () => readSiteData(token, sigFetch))
           const { rotated, ...usage } = data
-          if (rotated) await persistRotation(async () => ({ type: "api", key: token }), rotated)
+          if (rotated) await persistRotation(async () => auth, rotated)
           return { balance: usage.balance ?? null, plan: usage.plan ?? null, user: usage.user ?? null, windows: usage.windows ?? [] }
         },
       },
@@ -1011,10 +1029,11 @@ async function MsmoliPlusPlugin(input = {}) {
         description: "立即执行 ModelScope 每日签到与自动喜欢任务（消耗当日喜欢次数，赚取魔粒）。",
         args: { type: "object", properties: {}, additionalProperties: false },
         async execute(_args, ctx = {}) {
-          const token = readStoredToken()
+          const auth = readStoredAuth()
+          const token = auth?.key ?? ""
           if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
           const sigFetch = ctx.abort ? (u, i) => fetch(u, { ...i, signal: ctx.abort }) : fetch
-          const getAuth = async () => ({ type: "api", key: token })
+          const getAuth = async () => auth
           const result = await withAccountLock(stateKey(token), () => checkinCore(getAuth, token, sigFetch))
           return { outcome: result.outcome, message: result.message }
         },
@@ -1029,7 +1048,7 @@ export const __test = {
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
   readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId,
-  idleWatchSSE, withAccountLock, readStoredToken, nameFromInfo, readUserName, readSiteData,
+  idleWatchSSE, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
   REASONING_MODELS, CONTEXT_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
 }

@@ -64,10 +64,11 @@ node --test test/plugin.test.mjs   # 单元（模拟响应，不发真实请求�
 node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生）
 ```
 
-49 项单元测试 + 29 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+52 项单元测试 + 30 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
 
 ## 变更记录
 
+- **0.3.7**：全面自检修复三处真实 bug——① **会话轮换后去重记忆丢失**：`runTasks` 原先只按起始令牌哈希保存已收藏集合，而宿主回写的是轮换后的令牌，下次签到读不到旧记忆 → 重新收藏已收藏目标、白白消耗喜欢次数（#317 死喜欢在轮换场景下复发）。改为同时按起始令牌与最终令牌双键持久化。② **tool 钩子轮换回写丢字段**：`modelscope_status`/`modelscope_checkin` 原先用伪造的 `{type:"api",key}` 记录回写轮换令牌，会抹掉宿主存在账号上的其它字段；新增 `readStoredAuth()` 返回完整记录，回写时合并保留。③ **模型条目缺顶层工具拼写**：`modelEntry` 只写了 `capabilities.toolcall`，缺契约要求的顶层 `toolcall`（动态目录）/`tool_call`（静态 config）——写错位置宿主静默判为不支持工具；补齐两种拼写与顶层 `attachment`。
 - **0.3.6**：功能补全——按各模型权威 `config.json`（`max_position_embeddings`）实测填入 `limit.context`（18 个在用模型；MiniMax-M1-80k 按其服务窗口取 80k，未知模型保持 0 不臆造）；额度卡片显示**真实账号名**（login/info 的 `Data.Name`，按令牌缓存）；新增**��包 tool 钩子** `modelscope_status`/`modelscope_models`/`modelscope_checkin`（复用本插件登录态，透传 `ctx.abort` 55s 信号）。
 - **0.3.5**：稳定性补全——loader 加 **SSE 空闲看门狗**（45s 无真实 `data:` 事件即中止，keepalive 不算进度）+ **首字节超时**（60s，超时 504、用户取消 499）；usage/checkin/卡片动作按账号**互斥串行**消除会话轮换竞态；喜欢遇 403 自动重取 CSRF 并重试一次；新增**卡片按钮「立即签到+喜欢」**（`magpie.cardActions===true` 才声明）。
 - **0.3.4**：修复自动喜欢「死功能」——站点按实体永久去重（重复收藏回 400 `10010901002`），静态 8 目标在头一两天后全部撞去重、每日 0 入账。改为：持久化已收藏集合（`modelscope-starred.json`，按令牌哈希键控）+ 从实测可用目录自动挑未收藏目标 + PUT 间隔 1.2s + 把去重码识别为「已收藏、记住并跳过」。日奖励基线改到登录调用之前读取（此前快照在登录后取，永远误报「此前已到账」）。按 usage.jsonl 实测给 5 个会思考的模型声明 `reasoning:true`。目录失败回退给全量实测可用集并打 `magpie.fellBack` 标记 + 成功 10min/失败 30s 缓存与 inflight 去重。上游 429 无 `Retry-After` 时补默认值。清理 legacy `apiId`、config 不再覆盖用户自定义模型条目。
