@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.10
+// ModelScope Magicube companion for magpie — v0.3.11
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.10 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.11 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -192,7 +192,11 @@ function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
 }
 
 function idleWatchSSE(body, idleMs, onIdle) {
-  return idleWatchBody(body, idleMs, onIdle, (text) => text.includes("data:"))
+  // Only a line that actually starts with `data:` is a real event. A comment
+  // frame (`: ...`) must not keep a dead stream alive — even when its payload
+  // happens to contain the text `data:`. The 8-char tail in idleWatchBody also
+  // makes a marker split across two chunks count correctly.
+  return idleWatchBody(body, idleMs, onIdle, (text) => /(^|[\r\n])data:/.test(text))
 }
 
 // AbortSignal.any only exists on newer runtimes; fall back to a controller that
@@ -466,10 +470,10 @@ function catalogFrom(payload, liveSet = LIVE_MODEL_SET) {
   return catalog
 }
 
-// True only for an abort we own; caller cancellation and our own timeout both
-// surface as AbortError and must be re-thrown instead of being served as a
-// fallback (a cancelled tool call must reject, not report a stale catalog).
-const isAbort = (error) => error?.name === "AbortError" || /abort/i.test(String(error?.message ?? ""))
+// Only a real AbortError is caller cancellation. Node's AbortSignal.timeout
+// rejects with TimeoutError ("The operation was aborted due to timeout"); that
+// is an outage and must still hit the negative cache / fallback path.
+const isAbort = (error) => error?.name === "AbortError"
 
 async function fetchCatalog(fetchImpl = fetch) {
   const { response, body } = await requestJson(API_BASE, cookieJarFrom(""), "/models", { fetchImpl })
@@ -844,26 +848,41 @@ async function readSiteData(token, fetchImpl = fetch) {
   if (!token) throw Object.assign(new Error("缺少 ModelScope 访问令牌"), { signIn: "expired" })
   const failures = []
   let unauthorizedSites = 0
+  // A session rotation can land before a later step fails. Keep it on the
+  // thrown error so the caller can persist it instead of falling back to the
+  // (possibly invalidated) starting token on the next run.
+  let rotated = ""
   for (const site of SITES) {
     const jar = cookieJarFrom(token)
     try {
       const balance = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
+      if (jar.token !== token) rotated = jar.token
       if (unauthorizedOf(balance)) {
         const retry = await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true }).catch(() => null)
-        if (retry && !unauthorizedOf(retry)) {
-          const again = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
-          if (!unauthorizedOf(again) && again.response.ok && okEnvelope(again.body)) {
-            const ledger = await requestJson(site, jar, `${LEDGER_PATH}?page=1&page_size=${PAGE_SIZE}`, { fetchImpl })
-            const rate = await requestJson(site, jar, RATE_PATH, { fetchImpl }).catch(() => null)
-            const rules = await requestJson(site, jar, RULES_PATH, { fetchImpl }).catch(() => null)
-            const walked = await readLedger(site, jar, ledger, fetchImpl)
-            const user = await readUserName(site, jar, token, fetchImpl, retry.body)
-            return { ...summarize(again.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), ...(user ? { user } : {}), rotated: jar.token !== token ? jar.token : "" }
-          }
+        if (jar.token !== token) rotated = jar.token
+        // login/info succeeding proves the session is still valid. A later
+        // balance failure (5xx/network/empty envelope) is an outage, not a
+        // rejected credential — counting it as one falsely signs the account out.
+        if (!retry || unauthorizedOf(retry)) {
+          unauthorizedSites++
+          failures.push(new Error("站点拒绝了访问令牌"))
+          continue
         }
-        unauthorizedSites++
-        failures.push(new Error("站点拒绝了访问令牌"))
-        continue
+        const again = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
+        if (jar.token !== token) rotated = jar.token
+        if (unauthorizedOf(again)) {
+          unauthorizedSites++
+          failures.push(new Error("站点拒绝了访问令牌"))
+          continue
+        }
+        if (!again.response.ok) throw new Error(`余额接口 HTTP ${again.response.status}`)
+        if (!okEnvelope(again.body)) throw new Error("余额接口返回失败")
+        const ledger = await requestJson(site, jar, `${LEDGER_PATH}?page=1&page_size=${PAGE_SIZE}`, { fetchImpl })
+        const rate = await requestJson(site, jar, RATE_PATH, { fetchImpl }).catch(() => null)
+        const rules = await requestJson(site, jar, RULES_PATH, { fetchImpl }).catch(() => null)
+        const walked = await readLedger(site, jar, ledger, fetchImpl)
+        const user = await readUserName(site, jar, token, fetchImpl, retry.body)
+        return { ...summarize(again.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), ...(user ? { user } : {}), rotated: jar.token !== token ? jar.token : "" }
       }
       if (!balance.response.ok) throw new Error(`余额接口 HTTP ${balance.response.status}`)
       if (!okEnvelope(balance.body)) throw new Error("余额接口返回失败")
@@ -875,15 +894,18 @@ async function readSiteData(token, fetchImpl = fetch) {
       const user = await readUserName(site, jar, token, fetchImpl)
       return { ...summarize(balance.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), ...(user ? { user } : {}), rotated: jar.token !== token ? jar.token : "" }
     } catch (error) {
+      if (jar.token !== token) rotated = jar.token
       failures.push(error)
     }
   }
   if (unauthorizedSites === SITES.length) {
-    throw Object.assign(new Error("访问令牌失效，或不属于已支持的 ModelScope 站点"), { signIn: "expired" })
+    throw Object.assign(new Error("访问令牌失效，或不属于已支持的 ModelScope 站点"), { signIn: "expired", ...(rotated ? { rotated } : {}) })
   }
-  throw failures.filter((e) => !/站点拒绝了访问令牌/.test(String(e?.message))).at(-1)
+  const err = failures.filter((e) => !/站点拒绝了访问令牌/.test(String(e?.message))).at(-1)
     || failures.at(-1)
     || new Error("读取魔粒信息失败")
+  if (rotated) err.rotated = rotated
+  throw err
 }
 
 function safeError(error, token = "") {
@@ -1091,6 +1113,9 @@ async function MsmoliPlusPlugin(input = {}) {
           if (cardActions) usage.actions = [{ id: "checkin", label: "立即签到+喜欢" }]
           return usage
         } catch (error) {
+          // A rotation can land before a later read fails; persist it so the
+          // next call does not restart from a token the site already replaced.
+          if (error?.rotated) await persistRotation(getAuth, error.rotated).catch(() => {})
           return { error: safeError(error, token), ...(error?.signIn ? { signIn: error.signIn } : {}) }
         }
       },
@@ -1105,7 +1130,7 @@ async function MsmoliPlusPlugin(input = {}) {
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { message: safeError(error) } }
         if (!token) return { message: "请先配置 ModelScope ms- 访问令牌" }
-        const result = await withAccountLock(stateKey(token), () => checkinCore(getAuth, token))
+        const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh))
         return { message: result.message || result.outcome }
       },
     },
@@ -1134,9 +1159,14 @@ async function MsmoliPlusPlugin(input = {}) {
           const token = auth?.key ?? ""
           if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
           const getAuth = async () => readStoredAuth() ?? auth
-          const data = await lockAndRefresh(getAuth, token, (fresh) => readSiteData(fresh, toolFetch(ctx.abort)))
-          const { rotated, ...usage } = data
-          if (rotated) await persistRotation(getAuth, rotated)
+          // Persist inside the lock: releasing it before the writeback lets a
+          // concurrent status call re-read the old token and falsely report it dead.
+          const data = await lockAndRefresh(getAuth, token, async (fresh) => {
+            const d = await readSiteData(fresh, toolFetch(ctx.abort))
+            if (d.rotated) await persistRotation(getAuth, d.rotated)
+            return d
+          })
+          const { rotated: _rotated, ...usage } = data
           return { balance: usage.balance ?? null, plan: usage.plan ?? null, user: usage.user ?? null, windows: usage.windows ?? [] }
         },
       },

@@ -969,6 +969,136 @@ test("the model-list tool rejects an already cancelled context", async () => {
   } finally { globalThis.fetch = orig; T6.resetCatalogCache() }
 })
 
+// ── Round 7 regressions: abort width, rotation propagation, retry truth ───
+test("a TimeoutError with 'aborted' in its message is not treated as caller cancellation", async () => {
+  const timeout = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })
+  T6.resetCatalogCache()
+  let calls = 0
+  const fetchImpl = async () => { calls++; throw timeout }
+  try {
+    await assert.rejects(() => T6.cachedCatalog(fetchImpl), (e) => !!e?.fallback)
+    await assert.rejects(() => T6.cachedCatalog(fetchImpl), (e) => !!e?.fallback)
+    assert.equal(calls, 1, "a timed-out catalog must use the 30s negative cache")
+  } finally { T6.resetCatalogCache() }
+})
+
+test("an SSE comment whose payload contains 'data:' does not keep a dead stream alive", async () => {
+  let fired = false
+  const chunks = [r6enc(": data: ping\n\n"), r6enc(": data: ping\n\n")]
+  let i = 0
+  const body = new ReadableStream({ pull(c) { if (i < chunks.length) { c.enqueue(chunks[i++]); return } return new Promise(() => {}) } })
+  const watched = T6.idleWatchSSE(body, 60, () => { fired = true })
+  const reader = watched.getReader()
+  await assert.rejects(async () => { for (let i = 0; i < 5; i++) await reader.read() })
+  assert.equal(fired, true)
+})
+
+test("readSiteData surfaces a rotation that landed before a later step failed", async () => {
+  const OLD = "ms-" + "r7-partial-old", NEW = "ms-" + "r7-partial-new"
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.includes("/balance")) return json({ success: true, data: { available_balance: 100 } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+    if (url.includes("/transactions")) throw new Error("ledger bounce")
+    return json({ success: true })
+  }
+  try {
+    await assert.rejects(() => T6.readSiteData(OLD), (e) => e?.rotated === NEW)
+  } finally { globalThis.fetch = orig }
+})
+
+test("usage persists a rotation discovered by a failing read", async () => {
+  const OLD = "ms-" + "r7-usage-old", NEW = "ms-" + "r7-usage-new"
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => saved.push(a.key) } } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.includes("/balance")) return json({ success: true, data: { available_balance: 100 } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+    if (url.includes("/transactions")) throw new Error("ledger bounce")
+    return json({ success: true })
+  }
+  try {
+    const out = await plugin.auth.usage(async () => ({ type: "api", key: OLD }))
+    assert.ok(out.error)
+    assert.ok(saved.includes(NEW), JSON.stringify(saved))
+  } finally { globalThis.fetch = orig }
+})
+
+test("a transient balance failure after a successful login is not signIn expired", async () => {
+  const OLD = "ms-" + "r7-retry-old"
+  const orig = globalThis.fetch
+  let balances = 0
+  globalThis.fetch = async (url) => {
+    if (url.includes("/balance")) { balances++; return balances === 1 || balances === 3 ? json({ Code: "10010101003", Message: "not signed in" }, 401) : new Response("bounce", { status: 503 }) }
+    return json({ success: true })
+  }
+  try {
+    await assert.rejects(() => T6.readSiteData(OLD), (e) => e?.signIn !== "expired")
+    assert.equal(balances, 4)
+  } finally { globalThis.fetch = orig }
+})
+
+test("card action re-reads a token rotated while it waited for the lock", async () => {
+  const OLD = "ms-" + "r7-action-old", NEW = "ms-" + "r7-action-new"
+  let current = OLD
+  const store = { type: "api", key: OLD }
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { store.key = a.key; current = a.key } } } })
+  const getAuth = async () => ({ ...store })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
+    if (tok !== current) return json({ Code: "10010101003", Message: "not signed in" }, 401)
+    if (url.endsWith("/login/info")) {
+      if (current === OLD) { current = NEW; return json({ success: true, Data: { Name: "probe" } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` }) }
+      return json({ success: true })
+    }
+    if (url.includes("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 0, today_used: 0 }] })
+    return json({ success: true, data: { available_balance: 100 } })
+  }
+  try {
+    const [a, b] = await Promise.all([
+      plugin.auth.action(getAuth, null, { id: "checkin" }),
+      plugin.auth.action(getAuth, null, { id: "checkin" }),
+    ])
+    assert.ok(!/失效/.test(a.message), JSON.stringify(a))
+    assert.ok(!/失效/.test(b.message), JSON.stringify(b))
+    assert.equal(store.key, NEW)
+  } finally { globalThis.fetch = orig }
+})
+
+test("status tool writes a rotation back before releasing the account lock", async () => {
+  const OLD = "ms-" + "r7-status-old", NEW = "ms-" + "r7-status-new"
+  const authFile = nodePath.join(STATE_TMP, "plugin-auth-r7.json")
+  writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: OLD } }), "utf8")
+  const prevFile = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = authFile
+  let current = OLD
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { current = a.key; writeFileSync(authFile, JSON.stringify({ "msmoli-plus": a }), "utf8") } } } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
+    if (url.includes("/balance")) {
+      if (tok !== current) return json({ Code: "10010101003", Message: "not signed in" }, 401)
+      if (current === OLD) { current = NEW; return json({ success: true, data: { available_balance: 100 } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` }) }
+      return json({ success: true, data: { available_balance: 100 } })
+    }
+    if (url.includes("/transactions")) return json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    return json({ success: true })
+  }
+  try {
+    const [a, b] = await Promise.all([
+      plugin.tool.modelscope_status.execute({}),
+      plugin.tool.modelscope_status.execute({}),
+    ])
+    assert.equal(a.balance, "100 魔粒可用")
+    assert.equal(b.balance, "100 魔粒可用", JSON.stringify(b))
+    assert.equal(current, NEW)
+  } finally {
+    globalThis.fetch = orig
+    if (prevFile === undefined) delete process.env.MODELSCOPE_AUTH_FILE
+    else process.env.MODELSCOPE_AUTH_FILE = prevFile
+  }
+})
+
 test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)

@@ -64,9 +64,11 @@ node --test test/plugin.test.mjs   # 单元（模拟响应，不发真实请求�
 node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生）
 ```
 
-75 项单元测试 + 32 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+78 项单元测试 + 32 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
 
 ## 变更记录
+
+- **0.3.11**：补修 0.3.10 未实际落地的 0.3.10 变更（版本文档先行、代码遗漏），并增加两处审计发现——① `isAbort` 现仅认 `AbortError`（`TimeoutError` 的 message 含 "aborted"，旧写法跳过负缓存并让 models 工具直接抛）；② SSE 空闲判定改为仅认行首 `data:`，注释帧 `: data: ping` 不再续命；③ `auth.action` 也接入 `lockAndRefresh`；④ `readSiteData` 在任意站点读取失败时保留已发生的会话轮换并挂到 error 上，usage 侧持久化；⑤ 401 重试链中 login/info 已成功即证明令牌有效，第二次 balance 瞬态失败不再被当失效而误标账号；⑥ `modelscope_status` 在锁内写回轮换令牌，避免并发调用读到旧令牌。新增 7 项回归测试（78 项全绿）。
 
 - **0.3.10**：第七轮自检修复 3 处真实缺陷——① **`isAbort` 过宽误杀超时**：`/abort/i` 匹配了 Node `TimeoutError`（"The operation was aborted due to timeout"），导致 `requestJson` 的 10s 单请求超时被当成调用方取消，跳过 30s 目录失败缓存并让 models 工具直接抛错；改为仅认 `name==="AbortError"`。② **卡片动作未走 `lockAndRefresh`**：`auth.action` 仍用旧 `withAccountLock`，等锁期间发生的轮换被忽略，第二个并发 action 拿旧令牌打两站全 401 并报「登录态失效」；改为与 `checkin` 一致的 `lockAndRefresh`。③ **`readSiteData` 部分成功丢失轮换**：balance/login 拿到新 session 但后续 ledger 抛错时，catch 只推入 error 而丢弃 `jar.token`，`usage` 钩子无法持久化新令牌、下次仍从死令牌开始；现在在 catch 中捕获 `jar.token` 变化并挂到抛出的 error 上，`usage` 侧在重抛前调用 `persistRotation`。新增 4 项回归测试（75 项全绿）。
 
