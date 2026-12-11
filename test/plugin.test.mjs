@@ -726,6 +726,88 @@ test("starred dedupe memory survives a mid-run session rotation", async () => {
   } finally { globalThis.fetch = orig; resetCatalogCache() }
 })
 
+// ── v0.3.8 regression: TTFB lead, lock arg hygiene, walk depth, fallback, static set ──
+const { cachedCatalog, TTFB_MS, LIVE_MODELS, PROVIDER_ID: PID } = __test
+
+test("TTFB guard constant stays ahead of the host 55s abort window", () => {
+  assert.ok(TTFB_MS < 55_000, `TTFB_MS ${TTFB_MS} must lead the 55s host abort`)
+})
+
+test("withAccountLock never leaks a prior rejection reason into the next task", async () => {
+  const seen = []
+  await assert.rejects(withAccountLock("v038-lock", async () => { seen.push("first"); throw new Error("boom") }), /boom/)
+  await withAccountLock("v038-lock", (arg) => { seen.push(arg) })
+  assert.equal(seen[0], "first")
+  assert.ok(seen[1] === void 0, "next fn must be called with no arguments")
+})
+
+test("readStoredAuth walk has a depth bound and does not crash on deep nesting", () => {
+  // A valid record buried beyond the depth cap must be ignored, not crash the walk.
+  let deep = { type: "api", key: "ms-" + "deepbutvalid9" }
+  for (let i = 0; i < 14; i++) deep = { child: deep }
+  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": deep }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
+  try {
+    const rec = readStoredAuth()
+    assert.equal(rec, null, "record beyond the depth cap is not surfaced")
+  } finally { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
+})
+
+test("cachedCatalog normalizes a non-Error throw and still attaches the fallback", async () => {
+  resetCatalogCache()
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => { throw "network-string-error" }
+  try {
+    const e = await cachedCatalog().then(() => null, (err) => err)
+    assert.ok(e instanceof Error, "a raw string throw becomes an Error")
+    assert.ok(e.fallback, "the fallback catalog is attached")
+    assert.ok(Object.keys(e.fallback).length >= __test.LIVE_MODELS.length - 1)
+  } finally { globalThis.fetch = orig; resetCatalogCache() }
+})
+
+test("config static model table carries the full measured live set as fallback", async () => {
+  const plugin = await pluginFactory({})
+  const config = { provider: {} }
+  plugin.config(config)
+  const models = config.provider[PID].models
+  for (const id of LIVE_MODELS) assert.ok(models[id], `static fallback missing ${id}`)
+  // a user customization still wins over the plugin-provided entry
+  const custom = { provider: { [PID]: { models: { [__test.DEFAULT_MODEL]: { name: "别名", limit: { context: 7 } } } } } }
+  plugin.config(custom)
+  assert.equal(custom.provider[PID].models[__test.DEFAULT_MODEL].name, "别名")
+})
+
+test("rotation rejects an HTTP 200 failed business envelope", async () => {
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (auth) => saved.push(auth) } }, magpie: { option: () => 0 } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.endsWith("/login/info")) return json({ success: true }, 200, { "Set-Cookie": "m_session_id=ms-bogus-token; Path=/" })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [] })
+    return json({ success: false, code: "InvalidAuthentication" }, 200)
+  }
+  try {
+    await plugin.auth.checkin(async () => ({ type: "api", key: "ms-original-token" }))
+    assert.equal(saved.length, 0, "failed envelope must not replace a working token")
+  } finally { globalThis.fetch = orig }
+})
+
+test("rotation rejects HTTP 200 carrying the not-signed-in business code", async () => {
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (auth) => saved.push(auth) } }, magpie: { option: () => 0 } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.endsWith("/login/info")) return json({ success: true }, 200, { "Set-Cookie": "m_session_id=ms-bogus-token; Path=/" })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [] })
+    return json({ Code: "10010101003", Message: "user not logged in" }, 200)
+  }
+  try {
+    await plugin.auth.checkin(async () => ({ type: "api", key: "ms-original-token" }))
+    assert.equal(saved.length, 0, "200 + not-signed-in code must not replace a working token")
+  } finally { globalThis.fetch = orig }
+})
+
 test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)

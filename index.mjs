@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.7
+// ModelScope Magicube companion for magpie — v0.3.8
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.7 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.8 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -23,7 +23,7 @@ const PAGE_SIZE = 50
 const MAX_PAGES = 8
 const MAX_LIKE_ATTEMPTS = 24
 const LIKE_PACING_MS = 1_200
-const TTFB_MS = 60_000
+const TTFB_MS = 50_000 // < host ctx.abort 55s so the clean 504 fires first
 const SSE_IDLE_MS = 45_000
 const AUTH_PATH = "/api/v1/users/login/info"
 const BALANCE_PATH = "/openapi/v1/magicubes/balance"
@@ -127,7 +127,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const accountLocks = (globalThis.__msmoliAccountLocks ??= new Map())
 function withAccountLock(key, fn) {
   const prev = accountLocks.get(key) || Promise.resolve()
-  const run = prev.then(fn, fn)
+  // Call fn with no arguments regardless of whether the previous holder
+  // resolved or rejected — a rejection reason must never leak into the next task.
+  const run = prev.then(() => fn(), () => fn())
   accountLocks.set(key, run.then(() => {}, () => {}))
   return run
 }
@@ -245,10 +247,10 @@ function readStoredAuth() {
       if ((k === PROVIDER_ID || k.startsWith(`${PROVIDER_ID}#`)) && valid(v)) return v
     }
     let found = null
-    const walk = (o) => {
-      if (found || !isRecord(o)) return
+    const walk = (o, depth = 0) => {
+      if (found || !isRecord(o) || depth > 10) return
       if (valid(o)) { found = o; return }
-      for (const v of Object.values(o)) walk(v)
+      for (const v of Object.values(o)) walk(v, depth + 1)
     }
     walk(raw)
     return found
@@ -428,7 +430,10 @@ async function cachedCatalog(fetchImpl = fetch) {
     } catch (error) {
       const data = liveFallback()
       catalogCache = { at: Date.now(), ok: false, data }
-      throw Object.assign(error, { fallback: data })
+      // Normalize to an Error so the fallback property survives the rejection
+      // even if the underlying throw was a non-Error value.
+      const err = error instanceof Error ? error : new Error(String(error))
+      throw Object.assign(err, { fallback: data })
     } finally {
       catalogInflight = null
     }
@@ -822,8 +827,8 @@ async function MsmoliPlusPlugin(input = {}) {
       // token is not valid on .cn, and vice versa).
       let ok = false
       for (const site of SITES) {
-        const { response } = await requestJson(site, cookieJarFrom(token), BALANCE_PATH, { fetchImpl: fetch })
-        if (response.ok) { ok = true; break }
+        const { response, body } = await requestJson(site, cookieJarFrom(token), BALANCE_PATH, { fetchImpl: fetch })
+        if (response.ok && okEnvelope(body) && isRecord(body.data) && numeric(body.data.available_balance)) { ok = true; break }
       }
       if (!ok) return false
       const auth = await getAuth()
@@ -866,8 +871,13 @@ async function MsmoliPlusPlugin(input = {}) {
         name: previous.name || PROVIDER_NAME,
         npm: "@ai-sdk/openai-compatible",
         api: API_BASE,
-        // ??= per model: never overwrite a user-customized entry.
-        models: { [DEFAULT_MODEL]: modelEntry(DEFAULT_MODEL), ...previousModels },
+        // Static fallback set: the full measured live catalog, so a dynamic
+        // catalog outage still leaves every reachable model available. User
+        // customizations (previousModels) win over the plugin-provided entries.
+        models: {
+          ...Object.fromEntries(LIVE_MODELS.map((id) => [id, modelEntry(id)])),
+          ...previousModels,
+        },
       }
     },
     auth: {

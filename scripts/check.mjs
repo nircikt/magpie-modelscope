@@ -29,6 +29,8 @@ const cfg = { provider: {} }
 plugin.config(cfg)
 const entry = cfg.provider["msmoli-plus"]
 ok("static model present without login", !!entry.models[T.DEFAULT_MODEL])
+ok("static fallback covers every measured live model", T.LIVE_MODELS.every((id) => !!entry.models[id]))
+ok("TTFB watchdog precedes tool host timeout", T.TTFB_MS < 55000)
 ok("api base official origin", new URL(entry.api).origin === "https://api-inference.modelscope.cn")
 ok("modalities + capabilities both shaped", !!entry.models[T.DEFAULT_MODEL].modalities && !!entry.models[T.DEFAULT_MODEL].capabilities)
 ok("reasoning declared for measured model", T.modelEntry("Qwen/Qwen4-35B-A3B").capabilities.reasoning === true)

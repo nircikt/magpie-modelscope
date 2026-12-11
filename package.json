@@ -1,6 +1,6 @@
 {
   "name": "modelscope",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "ModelScope Magicube usage dashboard, human-driven rewards checklist, and OpenAI-compatible model provider for Magpie",
   "type": "module",
   "main": "./index.mjs",
