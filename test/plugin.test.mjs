@@ -808,6 +808,167 @@ test("rotation rejects HTTP 200 carrying the not-signed-in business code", async
   } finally { globalThis.fetch = orig }
 })
 
+// ── Round 6 regressions: cancellation, catalog honesty, rotation race ────
+const T6 = __test
+const R6_KEY = "ms-" + "round-six-fixture"
+const r6Hook = async () => (await pluginFactory({})).auth.loader(async () => ({ type: "api", key: R6_KEY }))
+const r6enc = (s) => new TextEncoder().encode(s)
+
+test("loader.fetch honours an already aborted Request signal before any network work", async () => {
+  const hook = await r6Hook()
+  const orig = globalThis.fetch
+  const ctrl = new AbortController()
+  ctrl.abort()
+  let called = 0
+  globalThis.fetch = async () => { called++; return new Response("ok") }
+  try {
+    const r = await hook.fetch(new Request(`${API_BASE}/chat/completions`, { signal: ctrl.signal }))
+    assert.equal(r.status, 499)
+    assert.equal(called, 0)
+  } finally { globalThis.fetch = orig }
+})
+
+test("caller cancellation after headers cancels the upstream SSE reader", async () => {
+  const hook = await r6Hook()
+  const orig = globalThis.fetch
+  const ctrl = new AbortController()
+  let cancelled = false
+  globalThis.fetch = async () => new Response(new ReadableStream({ pull() { return new Promise(() => {}) }, cancel() { cancelled = true } }), { headers: { "content-type": "text/event-stream" } })
+  try {
+    const r = await hook.fetch(`${API_BASE}/chat/completions`, { signal: ctrl.signal })
+    const reader = r.body.getReader()
+    const pending = reader.read()
+    ctrl.abort()
+    await assert.rejects(() => pending, { name: "AbortError" })
+    assert.equal(cancelled, true)
+  } finally { globalThis.fetch = orig }
+})
+
+test("caller cancellation after headers cancels a plain JSON body too", async () => {
+  const hook = await r6Hook()
+  const orig = globalThis.fetch
+  const ctrl = new AbortController()
+  let cancelled = false
+  globalThis.fetch = async () => new Response(new ReadableStream({ pull() { return new Promise(() => {}) }, cancel() { cancelled = true } }))
+  try {
+    const r = await hook.fetch(`${API_BASE}/chat/completions`, { signal: ctrl.signal })
+    const reader = r.body.getReader()
+    const pending = reader.read()
+    ctrl.abort()
+    await assert.rejects(() => pending, { name: "AbortError" })
+    assert.equal(cancelled, true)
+  } finally { globalThis.fetch = orig }
+})
+
+test("a stalled non-SSE body is guarded after its headers arrive", async () => {
+  let fired = false
+  const body = new ReadableStream({ pull() { return new Promise(() => {}) } })
+  const watched = T6.idleWatchBody(body, 40, () => { fired = true })
+  await assert.rejects(() => watched.getReader().read())
+  assert.equal(fired, true)
+})
+
+test("an SSE marker split across two chunks still counts as progress", async () => {
+  let fired = false
+  const chunks = [r6enc("da"), r6enc("ta: x\n\n")]
+  let i = 0
+  const body = new ReadableStream({ pull(c) { if (i < chunks.length) { c.enqueue(chunks[i++]); return } return new Promise(() => {}) } })
+  const watched = T6.idleWatchSSE(body, 300, () => { fired = true })
+  const reader = watched.getReader()
+  await reader.read()
+  await sleep(100)
+  await reader.read()
+  await sleep(100)
+  assert.equal(fired, false)
+  await reader.cancel()
+})
+
+test("HTTP 200 with a failed catalog envelope is reported as a fallback, not a live success", async () => {
+  const plugin = await pluginFactory({})
+  const orig = globalThis.fetch
+  T6.resetCatalogCache()
+  globalThis.fetch = async () => json({ success: false, code: "upstream_error" })
+  try {
+    const models = await plugin.provider.models()
+    assert.equal(models[T6.FELL_BACK], true)
+  } finally { globalThis.fetch = orig; T6.resetCatalogCache() }
+})
+
+test("Max-Age wins over an already expired Expires attribute", () => {
+  assert.equal(parseSetCookie("csrf_token=x; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=3600").deleted, false)
+})
+
+test("error responses never inject a CSRF cookie", () => {
+  const jar = cookieJarFrom("ms-" + "cookie-fixture")
+  jar.set({ getSetCookie: () => ["csrf_token=good"] }, { ok: true })
+  jar.set({ getSetCookie: () => ["csrf_token=bad"] }, { ok: false })
+  assert.equal(jar.csrf(), "good")
+})
+
+test("a broken auth store is reported as 503, not as an authentication failure", async () => {
+  const plugin = await pluginFactory({})
+  const hook = await plugin.auth.loader(async () => { throw new Error("storage down") })
+  const r = await hook.fetch(`${API_BASE}/chat/completions`, { method: "POST", body: "{}" })
+  assert.equal(r.status, 503)
+  assert.equal((await r.json()).error.type, "api_error")
+})
+
+test("a cancelled like run stops pacing instead of claiming success", async () => {
+  const ctrl = new AbortController()
+  let stars = 0
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/login/info")) return json({ success: true }, 200, { "Set-Cookie": "csrf_token=x" })
+    if (url.includes("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 20, today_used: 0, amount: 2 }] })
+    if (url.includes("/stars")) { stars++; if (stars === 1) ctrl.abort(); return json({ success: true }) }
+    return json({ success: true, data: { available_balance: 100 } })
+  }
+  const started = Date.now()
+  const out = await runTasks(SITE, cookieJarFrom(R6_KEY), { input: { magpie: { option: () => 20 } }, signal: ctrl.signal }, fetchImpl)
+  assert.ok(Date.now() - started < 400, `elapsed ${Date.now() - started}ms`)
+  assert.ok(stars <= 2, `stars ${stars}`)
+  assert.match(out.message, /取消/)
+})
+
+test("checkin uses a token rotated while it waited for the lock", async () => {
+  const T1 = "ms-" + "race-old-0001"
+  const T2 = "ms-" + "race-new-0002"
+  let current = T1
+  const store = { type: "api", key: T1 }
+  const plugin = await pluginFactory({ client: { auth: { set: async (auth) => { store.key = auth.key; current = auth.key } } } })
+  const getAuth = async () => ({ ...store })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
+    if (tok !== current) return json({ Code: "10010101003", Message: "user not logged in" }, 401)
+    if (url.endsWith("/login/info")) {
+      if (current === T1) { current = T2; return json({ success: true }, 200, { "Set-Cookie": `m_session_id=${T2}; Path=/` }) }
+      return json({ success: true })
+    }
+    if (url.includes("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 0, today_used: 0 }] })
+    return json({ success: true, data: { available_balance: 120 } })
+  }
+  try {
+    const [first, second] = await Promise.all([plugin.auth.checkin(getAuth), plugin.auth.checkin(getAuth)])
+    assert.equal(first.outcome, "claimed")
+    assert.equal(second.outcome, "claimed", JSON.stringify(second))
+    assert.equal(store.key, T2)
+  } finally { globalThis.fetch = orig }
+})
+
+test("the model-list tool rejects an already cancelled context", async () => {
+  const plugin = await pluginFactory({})
+  const orig = globalThis.fetch
+  const ctrl = new AbortController()
+  ctrl.abort()
+  let calls = 0
+  T6.resetCatalogCache()
+  globalThis.fetch = async () => { calls++; return json({ data: [{ id: T6.DEFAULT_MODEL }] }) }
+  try {
+    await assert.rejects(() => plugin.tool.modelscope_models.execute({}, { abort: ctrl.signal }), { name: "AbortError" })
+    assert.equal(calls, 0)
+  } finally { globalThis.fetch = orig; T6.resetCatalogCache() }
+})
+
 test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)

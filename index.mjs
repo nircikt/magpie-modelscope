@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.8
+// ModelScope Magicube companion for magpie — v0.3.9
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.8 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.9 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -119,6 +119,17 @@ const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x)
 const numeric = (x) => (typeof x === "number" || (typeof x === "string" && x.trim() !== "")) && Number.isFinite(Number(x))
 const money = (x) => Number(Number(x).toFixed(2))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+// Pacing must be interruptible: a cancelled tool call cannot sit inside the
+// per-account lock for another 12s of like pacing.
+function sleepUnlessAborted(ms, signal) {
+  if (!signal) return sleep(ms)
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve() }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener("abort", done, { once: true })
+  })
+}
 
 // ── Per-account mutex ────────────────────────────────────────────────────
 // usage and checkin both touch the rotating m_session_id; running them at once
@@ -138,18 +149,21 @@ function withAccountLock(key, fn) {
 // A stream that stops sending real events must not hold the single concurrency
 // slot forever. Reset the idle timer only on chunks carrying a real `data:`
 // event; pure keepalive/comment frames do not count as progress.
-function idleWatchSSE(body, idleMs, onIdle) {
+function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
   const reader = body.getReader()
   const dec = new TextDecoder()
   let timer = null
   let ctrl = null
   let dead = false
+  // Keep a short tail so an event marker split across two chunks ("da" | "ta:")
+  // still counts as progress instead of looking like a dead stream.
+  let tail = ""
   const fire = () => {
     if (dead) return
     dead = true
     try { onIdle() } catch {}
-    reader.cancel(new Error("SSE 空闲超时")).catch(() => {})
-    try { ctrl?.error(new Error("SSE 空闲超时")) } catch {}
+    reader.cancel(new Error("响应空闲超时")).catch(() => {})
+    try { ctrl?.error(new Error("响应空闲超时")) } catch {}
   }
   const arm = () => { clearTimeout(timer); timer = setTimeout(fire, idleMs) }
   return new ReadableStream({
@@ -160,7 +174,9 @@ function idleWatchSSE(body, idleMs, onIdle) {
         const { done, value } = await reader.read()
         if (dead) return
         if (done) { clearTimeout(timer); controller.close(); return }
-        if (dec.decode(value, { stream: true }).includes("data:")) arm()
+        const text = tail + dec.decode(value, { stream: true })
+        tail = text.slice(-8)
+        if (countsProgress(text)) arm()
         controller.enqueue(value)
       } catch (error) {
         clearTimeout(timer)
@@ -172,6 +188,53 @@ function idleWatchSSE(body, idleMs, onIdle) {
       dead = true
       reader.cancel(reason).catch(() => {})
     },
+  })
+}
+
+function idleWatchSSE(body, idleMs, onIdle) {
+  return idleWatchBody(body, idleMs, onIdle, (text) => text.includes("data:"))
+}
+
+// AbortSignal.any only exists on newer runtimes; fall back to a controller that
+// mirrors the first abort so a host on node 18 still honours cancellation.
+function mergeSignals(signals) {
+  const live = signals.filter((s) => s && typeof s.addEventListener === "function")
+  if (live.length <= 1) return live[0] ?? null
+  if (typeof AbortSignal.any === "function") return AbortSignal.any(live)
+  const ctrl = new AbortController()
+  for (const s of live) {
+    if (s.aborted) { ctrl.abort(); break }
+    s.addEventListener("abort", () => ctrl.abort(), { once: true })
+  }
+  return ctrl.signal
+}
+
+// Keep cancellation attached until the response body ends, not only until
+// headers arrive. Reader cancellation also handles fetch implementations that
+// stop observing their AbortSignal after resolving the Response.
+function cancellableBody(body, signal, detach) {
+  const reader = body.getReader()
+  let controller, dead = false
+  const cleanup = () => { signal.removeEventListener("abort", abort); detach() }
+  const abort = () => {
+    if (dead) return
+    dead = true
+    const error = Object.assign(new Error("请求已取消"), { name: "AbortError" })
+    cleanup()
+    reader.cancel(error).catch(() => {})
+    controller.error(error)
+  }
+  return new ReadableStream({
+    start(c) { controller = c; signal.addEventListener("abort", abort, { once: true }); if (signal.aborted) abort() },
+    async pull(c) {
+      if (dead) return
+      try {
+        const { done, value } = await reader.read()
+        if (dead) return
+        if (done) { dead = true; cleanup(); c.close() } else c.enqueue(value)
+      } catch (error) { if (!dead) { dead = true; cleanup(); c.error(error) } }
+    },
+    cancel(reason) { dead = true; cleanup(); return reader.cancel(reason) },
   })
 }
 
@@ -271,17 +334,21 @@ function parseSetCookie(header) {
   const name = parts[0].slice(0, eq).trim()
   const value = parts[0].slice(eq + 1).trim()
   if (!name) return null
-  let deleted = false
+  let maxAge = null
+  let expired = false
   for (const part of parts.slice(1)) {
     const [rawKey, ...rest] = part.split("=")
     const key = rawKey.trim().toLowerCase()
     const val = rest.join("=").trim()
-    if (key === "max-age" && Number(val) <= 0) deleted = true
+    if (key === "max-age" && val !== "" && Number.isFinite(Number(val))) maxAge = Number(val) > 0
     if (key === "expires") {
       const at = Date.parse(val)
-      if (Number.isFinite(at) && at <= Date.now()) deleted = true
+      if (Number.isFinite(at) && at <= Date.now()) expired = true
     }
   }
+  // RFC 6265 §5.2.2: Max-Age takes precedence; a stale Expires must not
+  // invalidate a cookie that explicitly says it is still alive.
+  let deleted = maxAge === null ? expired : !maxAge
   if (value === "") deleted = true
   return { name, value, deleted }
 }
@@ -290,7 +357,7 @@ function cookieJarFrom(token) {
   const jar = new Map()
   jar.set("m_session_id", token)
   const setCookieNames = new Set(["csrf_token", "csrf_session", "source"])
-  const set = (headers, { allowSession = false } = {}) => {
+  const set = (headers, { allowSession = false, ok = true } = {}) => {
     let rotated = false
     const values = typeof headers?.getSetCookie === "function" ? headers.getSetCookie()
       : typeof headers?.get === "function" && headers.get("set-cookie") ? [headers.get("set-cookie")]
@@ -302,7 +369,7 @@ function cookieJarFrom(token) {
         if (!allowSession) continue
         if (jar.get("m_session_id") !== parsed.value) rotated = true
         jar.set("m_session_id", parsed.value)
-      } else if (setCookieNames.has(parsed.name)) {
+      } else if (setCookieNames.has(parsed.name) && ok) {
         jar.set(parsed.name, parsed.value)
       }
     }
@@ -350,7 +417,7 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
   let parsed = null
   try { parsed = text ? JSON.parse(text) : {} } catch { throw new Error("ModelScope 返回了非 JSON 响应") }
   const signedIn = response.ok && okEnvelope(parsed)
-  const rotated = jar.set(response.headers, { allowSession: allowSession && signedIn })
+  const rotated = jar.set(response.headers, { allowSession: allowSession && signedIn, ok: response.ok })
   return { response, body: parsed, rotated }
 }
 
@@ -399,9 +466,17 @@ function catalogFrom(payload, liveSet = LIVE_MODEL_SET) {
   return catalog
 }
 
+// True only for an abort we own; caller cancellation and our own timeout both
+// surface as AbortError and must be re-thrown instead of being served as a
+// fallback (a cancelled tool call must reject, not report a stale catalog).
+const isAbort = (error) => error?.name === "AbortError" || /abort/i.test(String(error?.message ?? ""))
+
 async function fetchCatalog(fetchImpl = fetch) {
   const { response, body } = await requestJson(API_BASE, cookieJarFrom(""), "/models", { fetchImpl })
   if (!response.ok) throw new Error(`ModelScope 模型目录 HTTP ${response.status}`)
+  // A 200 carrying a failed envelope is an outage too: without this the empty
+  // body normalized to the fallback set was cached as a live success for 10min.
+  if (!Array.isArray(body?.data) || !body.data.some((row) => LIVE_MODEL_SET.has(row?.id))) throw new Error("ModelScope 模型目录响应格式不符合预期")
   return catalogFrom(body)
 }
 
@@ -428,6 +503,7 @@ async function cachedCatalog(fetchImpl = fetch) {
       catalogCache = { at: Date.now(), ok: true, data }
       return data
     } catch (error) {
+      if (isAbort(error)) throw error
       const data = liveFallback()
       catalogCache = { at: Date.now(), ok: false, data }
       // Normalize to an Error so the fallback property survives the rejection
@@ -658,6 +734,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
   let attempts = 0
   let skipped = 0
   let already = 0
+  let cancelled = false
   if (want > 0) {
     const likeRule = before.get("interaction_like")
     const remain = likeRule && numeric(likeRule.today_remain) ? Number(likeRule.today_remain) : null
@@ -672,7 +749,8 @@ async function runTasks(site, jar, opts, fetchImpl) {
       let csrfRetried = false
       for (const model of candidates) {
         if (done >= budget || attempts >= limit) break
-        if (attempts > 0) await sleep(LIKE_PACING_MS)
+        if (opts.signal?.aborted) { cancelled = true; break }
+        if (attempts > 0) await sleepUnlessAborted(LIKE_PACING_MS, opts.signal)
         attempts++
         try {
           let res = await requestJson(site, jar, STARS_PATH.replace("{model}", model), {
@@ -729,6 +807,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
     else parts.push("今日喜欢次数已用完")
   }
   if (skipped > 0) parts.push(`跳过 ${skipped} 个不可用模型`)
+  if (cancelled) parts.push("喜欢任务已被取消")
 
   // Persist the dedupe memory under BOTH the starting token and the final
   // (possibly rotated) token: the host keeps whichever token survives, and the
@@ -841,15 +920,37 @@ async function MsmoliPlusPlugin(input = {}) {
   }
 
   const cardActions = input?.magpie?.cardActions === true
+  // A rotation performed while this call waited for the lock makes the captured
+  // token stale: re-read the stored credential once the lock is held and switch
+  // to it (serializing on its key) instead of failing both sites with 401.
+  const lockAndRefresh = async (getAuth, token, fn) => withAccountLock(stateKey(token), async () => {
+    let fresh = token
+    try { fresh = tokenOf(await getAuth()) || token } catch {}
+    if (fresh === token) return fn(token)
+    return withAccountLock(stateKey(fresh), () => fn(fresh))
+  })
+  // Tool hooks get a 55s ctx.abort; merge it with the request's own 10s timeout
+  // instead of replacing it, so a hung site read still gives up on schedule.
+  const toolFetch = (signal) => (url, init = {}) => {
+    if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { name: "AbortError" })
+    const merged = mergeSignals([init.signal, signal])
+    return fetch(url, { ...init, ...(merged ? { signal: merged } : {}) })
+  }
   // Shared sign-in + like core, used by both the daily checkin hook and the
   // card action so they behave identically and share the per-account lock.
-  const checkinCore = async (getAuth, token, fetchImpl = fetch) => {
+  const checkinCore = async (getAuth, token, fetchImpl = fetch, signal = null) => {
     const failures = []
     for (const site of SITES) {
       const jar = cookieJarFrom(token)
       try {
-        const result = await runTasks(site, jar, { input }, fetchImpl)
-        if (result.signIn) return result
+        const result = await runTasks(site, jar, { input, signal }, fetchImpl)
+        // Only the last site's refusal means the token is really dead: .cn rejects
+        // a .ai account's token, so signing out on the first refusal would kill a
+        // working account.
+        if (result.outcome === "failed" && site !== SITES.at(-1)) {
+          failures.push(Object.assign(new Error(result.message), result.signIn ? { signIn: result.signIn } : {}))
+          continue
+        }
         const rotated = jar.token
         if (rotated && rotated !== token) await persistRotation(getAuth, rotated)
         const { rotated: _r, ...answer } = result
@@ -915,7 +1016,11 @@ async function MsmoliPlusPlugin(input = {}) {
               return Response.json({ error: { message: "无效的模型请求 URL" } }, { status: 400 })
             }
             let token = ""
-            try { token = tokenOf(await getAuth()) } catch (error) { return errorResponse(safeError(error)) }
+            // A broken auth store is a runtime failure, not a rejected key:
+            // reporting 401 would make the gateway sign the account out.
+            try { token = tokenOf(await getAuth()) } catch (error) {
+              return Response.json({ error: { message: safeError(error), type: "api_error" } }, { status: 503 })
+            }
             if (!token) return errorResponse("ModelScope Access Token 缺失或格式无效")
             const headers = new Headers(reqInput instanceof Request ? reqInput.headers : undefined)
             new Headers(init.headers).forEach((value, key) => headers.set(key, value))
@@ -924,10 +1029,14 @@ async function MsmoliPlusPlugin(input = {}) {
             // a dead connection cannot hold the single concurrency slot.
             const ctrl = new AbortController()
             const linkAbort = () => ctrl.abort()
-            if (init.signal) {
-              if (init.signal.aborted) ctrl.abort()
-              else init.signal.addEventListener("abort", linkAbort, { once: true })
-            }
+            // The caller's signal may live on init or on the Request itself
+            // (the SDK passes a Request); ignoring either leaks a cancelled
+            // call straight through to the upstream account.
+            const callerSignals = [init.signal, reqInput instanceof Request ? reqInput.signal : null].filter((s) => s && typeof s.addEventListener === "function")
+            const alreadyAborted = () => callerSignals.some((s) => s.aborted)
+            const callerSignal = mergeSignals(callerSignals)
+            if (alreadyAborted()) return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
+            callerSignal?.addEventListener("abort", linkAbort, { once: true })
             let timedOut = false
             const ttfbTimer = setTimeout(() => { timedOut = true; ctrl.abort() }, TTFB_MS)
             let response
@@ -935,13 +1044,13 @@ async function MsmoliPlusPlugin(input = {}) {
               response = await fetch(reqInput, { ...init, headers, signal: ctrl.signal })
             } catch (error) {
               clearTimeout(ttfbTimer)
-              init.signal?.removeEventListener?.("abort", linkAbort)
-              if (init.signal?.aborted) return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
+              callerSignal?.removeEventListener("abort", linkAbort)
+              if (alreadyAborted()) return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
               if (timedOut) return Response.json({ error: { message: "ModelScope 首字节超时" } }, { status: 504 })
               throw error
             }
             clearTimeout(ttfbTimer)
-            init.signal?.removeEventListener?.("abort", linkAbort)
+            callerSignal?.removeEventListener("abort", linkAbort)
             // Upstream 429 carries no Retry-After (measured 2026-12-11); the
             // gateway needs one to back off instead of hammering a spent account.
             if (response.status === 429 && !response.headers.get("retry-after")) {
@@ -950,10 +1059,20 @@ async function MsmoliPlusPlugin(input = {}) {
               return new Response(response.body, { status: response.status, statusText: response.statusText, headers: h })
             }
             const ct = response.headers.get("content-type") || ""
-            if (ct.includes("text/event-stream") && response.body) {
-              const watched = idleWatchSSE(response.body, SSE_IDLE_MS, () => ctrl.abort())
-              return new Response(watched, { status: response.status, statusText: response.statusText, headers: response.headers })
+            const isSSE = ct.includes("text/event-stream") && response.body
+            let body = response.body
+            if (isSSE) body = idleWatchSSE(body, SSE_IDLE_MS, () => ctrl.abort())
+            // A JSON body that stalls after its headers would hold the single
+            // concurrency slot with no timer at all; any byte counts as progress.
+            else if (body) body = idleWatchBody(body, TTFB_MS, () => ctrl.abort())
+            // After headers the fetch promise has settled, so only the plugin can
+            // still tear the body down when the caller walks away (V2).
+            if (body && callerSignal) {
+              const detach = () => callerSignal.removeEventListener("abort", linkAbort)
+              body = cancellableBody(body, callerSignal, detach)
             }
+            if (isSSE) return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+            if (body !== response.body) return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
             return response
           },
         }
@@ -963,8 +1082,8 @@ async function MsmoliPlusPlugin(input = {}) {
         try { token = tokenOf(await getAuth()) } catch (error) { return { error: safeError(error) } }
         if (!token) return { error: "请登录并填写 ModelScope ms- 访问令牌", signIn: "expired" }
         try {
-          const data = await withAccountLock(stateKey(token), async () => {
-            const d = await readSiteData(token)
+          const data = await lockAndRefresh(getAuth, token, async (fresh) => {
+            const d = await readSiteData(fresh)
             if (d.rotated) await persistRotation(getAuth, d.rotated)
             return d
           })
@@ -979,7 +1098,7 @@ async function MsmoliPlusPlugin(input = {}) {
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { outcome: "ineligible", message: safeError(error) } }
         if (!token) return { outcome: "ineligible", message: "请先配置 ModelScope ms- 访问令牌" }
-        return withAccountLock(stateKey(token), () => checkinCore(getAuth, token))
+        return lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh))
       },
       async action(getAuth, _provider, { id } = {}) {
         if (id !== "checkin") return { message: "未知操作" }
@@ -1014,19 +1133,23 @@ async function MsmoliPlusPlugin(input = {}) {
           const auth = readStoredAuth()
           const token = auth?.key ?? ""
           if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
-          const sigFetch = ctx.abort ? (u, i) => fetch(u, { ...i, signal: ctx.abort }) : fetch
-          const data = await withAccountLock(stateKey(token), () => readSiteData(token, sigFetch))
+          const getAuth = async () => readStoredAuth() ?? auth
+          const data = await lockAndRefresh(getAuth, token, (fresh) => readSiteData(fresh, toolFetch(ctx.abort)))
           const { rotated, ...usage } = data
-          if (rotated) await persistRotation(async () => auth, rotated)
+          if (rotated) await persistRotation(getAuth, rotated)
           return { balance: usage.balance ?? null, plan: usage.plan ?? null, user: usage.user ?? null, windows: usage.windows ?? [] }
         },
       },
       modelscope_models: {
         description: "列出 ModelScope 当前可用模型及其上下文长度、是否支持思考与工具调用。",
         args: { type: "object", properties: {}, additionalProperties: false },
-        async execute() {
+        async execute(_args, ctx = {}) {
           let catalog
-          try { catalog = await cachedCatalog() } catch { catalog = liveFallback() }
+          try { catalog = await cachedCatalog(toolFetch(ctx.abort)) } catch (error) {
+            // A cancelled call must reject; only a real outage may answer from the floor.
+            if (isAbort(error)) throw error
+            catalog = liveFallback()
+          }
           return {
             models: Object.values(catalog).map((m) => ({
               id: m.id, context: m.limit?.context || 0,
@@ -1042,9 +1165,11 @@ async function MsmoliPlusPlugin(input = {}) {
           const auth = readStoredAuth()
           const token = auth?.key ?? ""
           if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
-          const sigFetch = ctx.abort ? (u, i) => fetch(u, { ...i, signal: ctx.abort }) : fetch
-          const getAuth = async () => auth
-          const result = await withAccountLock(stateKey(token), () => checkinCore(getAuth, token, sigFetch))
+          const sigFetch = toolFetch(ctx.abort)
+          // Re-read the stored record inside the lock: a rotation that landed
+          // while this call waited must be picked up, not ignored.
+          const getAuth = async () => readStoredAuth() ?? auth
+          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, sigFetch, ctx.abort))
           return { outcome: result.outcome, message: result.message }
         },
       },
@@ -1058,7 +1183,7 @@ export const __test = {
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
   readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId,
-  idleWatchSSE, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData,
+  idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
   REASONING_MODELS, CONTEXT_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
 }
