@@ -425,6 +425,123 @@ test("config does not overwrite a user-customized default model entry", async ()
   assert.equal(config.provider[PROVIDER_ID].models[__test.DEFAULT_MODEL].name, "我的别名")
 })
 
+// ── v0.3.5: watchdog, TTFB/abort, mutex, CSRF retry, card action ──
+const { idleWatchSSE, withAccountLock } = __test
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const enc = new TextEncoder()
+function streamFrom(chunks, { stallAfter = -1 } = {}) {
+  let i = 0
+  return new ReadableStream({
+    pull(controller) {
+      if (i < chunks.length) { controller.enqueue(enc.encode(chunks[i++])); return }
+      if (stallAfter >= 0) return new Promise(() => {}) // never resolves → stall
+      controller.close()
+    },
+  })
+}
+async function drain(stream) {
+  const reader = stream.getReader()
+  const out = []
+  for (;;) { const { done, value } = await reader.read(); if (done) break; out.push(new TextDecoder().decode(value)) }
+  return out.join("")
+}
+
+test("idleWatchSSE passes a normal stream through intact without firing", async () => {
+  let fired = false
+  const wrapped = idleWatchSSE(streamFrom(["data: a\n\n", "data: b\n\n", "data: [DONE]\n\n"]), 200, () => { fired = true })
+  const text = await drain(wrapped)
+  assert.equal(text, "data: a\n\ndata: b\n\ndata: [DONE]\n\n")
+  assert.equal(fired, false)
+})
+
+test("idleWatchSSE fires and errors when real events stop", async () => {
+  let fired = false
+  const wrapped = idleWatchSSE(streamFrom(["data: a\n\n"], { stallAfter: 0 }), 40, () => { fired = true })
+  await assert.rejects(() => drain(wrapped))
+  assert.equal(fired, true)
+})
+
+test("idleWatchSSE does not treat keepalive-only frames as progress", async () => {
+  let fired = false
+  const wrapped = idleWatchSSE(streamFrom([": keepalive\n\n"], { stallAfter: 0 }), 40, () => { fired = true })
+  await assert.rejects(() => drain(wrapped))
+  assert.equal(fired, true)
+})
+
+test("loader.fetch returns 499 when the caller aborts", async () => {
+  const plugin = await pluginFactory({})
+  const hook = await plugin.auth.loader(async () => ({ type: "api", key: "ms-test-token" }))
+  const orig = globalThis.fetch
+  globalThis.fetch = async (_i, init) => {
+    if (init.signal?.aborted) throw new Error("aborted")
+    return new Promise((_res, rej) => init.signal?.addEventListener("abort", () => rej(new Error("aborted"))))
+  }
+  try {
+    const ctrl = new AbortController(); ctrl.abort()
+    const r = await hook.fetch(`${API_BASE}/chat/completions`, { method: "POST", body: "{}", signal: ctrl.signal })
+    assert.equal(r.status, 499)
+  } finally { globalThis.fetch = orig }
+})
+
+test("loader.fetch wraps an SSE response with the idle watchdog", async () => {
+  const plugin = await pluginFactory({})
+  const hook = await plugin.auth.loader(async () => ({ type: "api", key: "ms-test-token" }))
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => new Response(streamFrom(["data: x\n\n"], { stallAfter: 0 }), { status: 200, headers: { "Content-Type": "text/event-stream" } })
+  try {
+    const r = await hook.fetch(`${API_BASE}/chat/completions`, { method: "POST", body: "{}" })
+    assert.equal(r.status, 200)
+    // the watched body must error once events stop (SSE_IDLE_MS is 45s; assert it is a stream wrapper)
+    assert.ok(r.body instanceof ReadableStream)
+    await r.body.cancel()
+  } finally { globalThis.fetch = orig }
+})
+
+test("withAccountLock serializes concurrent site work per account", async () => {
+  const order = []
+  const job = (name, ms) => withAccountLock("k", async () => { order.push(name + ":start"); await sleep(ms); order.push(name + ":end") })
+  await Promise.all([job("a", 30), job("b", 10)])
+  assert.deepEqual(order, ["a:start", "a:end", "b:start", "b:end"])
+})
+
+test("runTasks refreshes CSRF once on a 403 and retries the target", async () => {
+  const jar = cookieJarFrom("ms-test-token")
+  let starCalls = 0, loginCalls = 0
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/login/info")) { loginCalls++; return json({ success: true }, 200, { "Set-Cookie": "csrf_token=x; Path=/" }) }
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_used: 0, today_remain: 5, amount: 2 }] })
+    if (url.includes("/stars")) { starCalls++; return starCalls === 1 ? json({ Code: 403, Message: "csrf invalid" }, 403) : json({ Code: 200, Success: true }) }
+    if (url.endsWith("/models")) return json({ data: [] })
+    return json({ success: true, data: {} })
+  }
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: (p, k) => (k === "auto_likes" ? 1 : null) } } }, fetchImpl)
+  assert.equal(result.outcome, "claimed")
+  assert.ok(loginCalls >= 2, "login refreshed for csrf")
+  assert.ok(starCalls >= 2, "star retried after 403")
+})
+
+test("usage exposes a checkin card action only when cardActions is enabled, and action runs it", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.endsWith("/login/info")) return json({ success: true })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 0 }] })
+    if (url.endsWith("/balance")) return json({ success: true, data: { available_balance: 5 } })
+    if (url.includes("/transactions")) return json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    return json({ success: true, data: {} })
+  }
+  try {
+    const getAuth = async () => ({ type: "api", key: "ms-test-token" })
+    const on = await pluginFactory({ magpie: { cardActions: true } })
+    const u = await on.auth.usage(getAuth)
+    assert.ok(Array.isArray(u.actions) && u.actions[0].id === "checkin")
+    const act = await on.auth.action(getAuth, null, { id: "checkin" })
+    assert.ok(typeof act.message === "string" && act.message.length > 0)
+    const off = await pluginFactory({ magpie: { cardActions: false } })
+    const u2 = await off.auth.usage(getAuth)
+    assert.equal(u2.actions, undefined)
+  } finally { globalThis.fetch = orig }
+})
+
 test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)

@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.4
+// ModelScope Magicube companion for magpie — v0.3.5
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.4 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.5 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -23,6 +23,8 @@ const PAGE_SIZE = 50
 const MAX_PAGES = 8
 const MAX_LIKE_ATTEMPTS = 24
 const LIKE_PACING_MS = 1_200
+const TTFB_MS = 60_000
+const SSE_IDLE_MS = 45_000
 const AUTH_PATH = "/api/v1/users/login/info"
 const BALANCE_PATH = "/openapi/v1/magicubes/balance"
 const LEDGER_PATH = "/openapi/v1/magicubes/transactions"
@@ -91,6 +93,59 @@ const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x)
 const numeric = (x) => (typeof x === "number" || (typeof x === "string" && x.trim() !== "")) && Number.isFinite(Number(x))
 const money = (x) => Number(Number(x).toFixed(2))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// ── Per-account mutex ────────────────────────────────────────────────────
+// usage and checkin both touch the rotating m_session_id; running them at once
+// can answer 401 with different session values and look like a refused sign-in.
+// Serialize site reads/writes per account (keyed by token hash, not provider id).
+const accountLocks = (globalThis.__msmoliAccountLocks ??= new Map())
+function withAccountLock(key, fn) {
+  const prev = accountLocks.get(key) || Promise.resolve()
+  const run = prev.then(fn, fn)
+  accountLocks.set(key, run.then(() => {}, () => {}))
+  return run
+}
+
+// ── SSE idle watchdog ────────────────────────────────────────────────────
+// A stream that stops sending real events must not hold the single concurrency
+// slot forever. Reset the idle timer only on chunks carrying a real `data:`
+// event; pure keepalive/comment frames do not count as progress.
+function idleWatchSSE(body, idleMs, onIdle) {
+  const reader = body.getReader()
+  const dec = new TextDecoder()
+  let timer = null
+  let ctrl = null
+  let dead = false
+  const fire = () => {
+    if (dead) return
+    dead = true
+    try { onIdle() } catch {}
+    reader.cancel(new Error("SSE 空闲超时")).catch(() => {})
+    try { ctrl?.error(new Error("SSE 空闲超时")) } catch {}
+  }
+  const arm = () => { clearTimeout(timer); timer = setTimeout(fire, idleMs) }
+  return new ReadableStream({
+    start(controller) { ctrl = controller; arm() },
+    async pull(controller) {
+      if (dead) return
+      try {
+        const { done, value } = await reader.read()
+        if (dead) return
+        if (done) { clearTimeout(timer); controller.close(); return }
+        if (dec.decode(value, { stream: true }).includes("data:")) arm()
+        controller.enqueue(value)
+      } catch (error) {
+        clearTimeout(timer)
+        controller.error(error)
+      }
+    },
+    cancel(reason) {
+      clearTimeout(timer)
+      dead = true
+      reader.cancel(reason).catch(() => {})
+    },
+  })
+}
 
 function tokenOf(auth) {
   if (auth?.type !== "api" || typeof auth.key !== "string") return ""
@@ -549,14 +604,24 @@ async function runTasks(site, jar, opts, fetchImpl) {
       const limit = Math.min(MAX_LIKE_ATTEMPTS, budget + 8)
       const newly = []
       let done = 0
+      let csrfRetried = false
       for (const model of candidates) {
         if (done >= budget || attempts >= limit) break
         if (attempts > 0) await sleep(LIKE_PACING_MS)
         attempts++
         try {
-          const res = await requestJson(site, jar, STARS_PATH.replace("{model}", model), {
+          let res = await requestJson(site, jar, STARS_PATH.replace("{model}", model), {
             method: "PUT", body: {}, fetchImpl, allowSession: true,
           })
+          // A 403 here is CSRF/risk control, not a dead model: refresh the csrf
+          // cookie via login/info once and retry this same target a single time.
+          if (res.response.status === 403 && !csrfRetried) {
+            csrfRetried = true
+            await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true }).catch(() => null)
+            res = await requestJson(site, jar, STARS_PATH.replace("{model}", model), {
+              method: "PUT", body: {}, fetchImpl, allowSession: true,
+            })
+          }
           if (unauthorizedOf(res)) {
             parts.push("喜欢接口返回未登录，已停止")
             break
@@ -681,6 +746,27 @@ async function MsmoliPlusPlugin(input = {}) {
     }
   }
 
+  const cardActions = input?.magpie?.cardActions === true
+  // Shared sign-in + like core, used by both the daily checkin hook and the
+  // card action so they behave identically and share the per-account lock.
+  const checkinCore = async (getAuth, token) => {
+    const failures = []
+    for (const site of SITES) {
+      const jar = cookieJarFrom(token)
+      try {
+        const result = await runTasks(site, jar, { input }, fetch)
+        if (result.signIn) return result
+        const rotated = jar.token
+        if (rotated && rotated !== token) await persistRotation(getAuth, rotated)
+        const { rotated: _r, ...answer } = result
+        return answer
+      } catch (error) {
+        failures.push(error)
+      }
+    }
+    return { outcome: "failed", message: failures.map((e) => safeError(e, token)).join("；").slice(0, 220) }
+  }
+
   return {
     config(config) {
       if (!isRecord(config.provider)) config.provider = {}
@@ -735,13 +821,39 @@ async function MsmoliPlusPlugin(input = {}) {
             const headers = new Headers(reqInput instanceof Request ? reqInput.headers : undefined)
             new Headers(init.headers).forEach((value, key) => headers.set(key, value))
             headers.set("Authorization", `Bearer ${token}`)
-            const response = await fetch(reqInput, { ...init, headers })
+            // TTFB guard: abort the underlying fetch if headers never arrive, so
+            // a dead connection cannot hold the single concurrency slot.
+            const ctrl = new AbortController()
+            const linkAbort = () => ctrl.abort()
+            if (init.signal) {
+              if (init.signal.aborted) ctrl.abort()
+              else init.signal.addEventListener("abort", linkAbort, { once: true })
+            }
+            let timedOut = false
+            const ttfbTimer = setTimeout(() => { timedOut = true; ctrl.abort() }, TTFB_MS)
+            let response
+            try {
+              response = await fetch(reqInput, { ...init, headers, signal: ctrl.signal })
+            } catch (error) {
+              clearTimeout(ttfbTimer)
+              init.signal?.removeEventListener?.("abort", linkAbort)
+              if (init.signal?.aborted) return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
+              if (timedOut) return Response.json({ error: { message: "ModelScope 首字节超时" } }, { status: 504 })
+              throw error
+            }
+            clearTimeout(ttfbTimer)
+            init.signal?.removeEventListener?.("abort", linkAbort)
             // Upstream 429 carries no Retry-After (measured 2026-12-11); the
             // gateway needs one to back off instead of hammering a spent account.
             if (response.status === 429 && !response.headers.get("retry-after")) {
               const h = new Headers(response.headers)
               h.set("retry-after", "30")
               return new Response(response.body, { status: response.status, statusText: response.statusText, headers: h })
+            }
+            const ct = response.headers.get("content-type") || ""
+            if (ct.includes("text/event-stream") && response.body) {
+              const watched = idleWatchSSE(response.body, SSE_IDLE_MS, () => ctrl.abort())
+              return new Response(watched, { status: response.status, statusText: response.statusText, headers: response.headers })
             }
             return response
           },
@@ -752,9 +864,13 @@ async function MsmoliPlusPlugin(input = {}) {
         try { token = tokenOf(await getAuth()) } catch (error) { return { error: safeError(error) } }
         if (!token) return { error: "请登录并填写 ModelScope ms- 访问令牌", signIn: "expired" }
         try {
-          const data = await readSiteData(token)
-          if (data.rotated) await persistRotation(getAuth, data.rotated)
+          const data = await withAccountLock(stateKey(token), async () => {
+            const d = await readSiteData(token)
+            if (d.rotated) await persistRotation(getAuth, d.rotated)
+            return d
+          })
           const { rotated, ...usage } = data
+          if (cardActions) usage.actions = [{ id: "checkin", label: "立即签到+喜欢" }]
           return usage
         } catch (error) {
           return { error: safeError(error, token), ...(error?.signIn ? { signIn: error.signIn } : {}) }
@@ -764,21 +880,15 @@ async function MsmoliPlusPlugin(input = {}) {
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { outcome: "ineligible", message: safeError(error) } }
         if (!token) return { outcome: "ineligible", message: "请先配置 ModelScope ms- 访问令牌" }
-        const failures = []
-        for (const site of SITES) {
-          const jar = cookieJarFrom(token)
-          try {
-            const result = await runTasks(site, jar, { input }, fetch)
-            if (result.signIn) return result
-            const rotated = jar.token
-            if (rotated && rotated !== token) await persistRotation(getAuth, rotated)
-            const { rotated: _r, ...answer } = result
-            return answer
-          } catch (error) {
-            failures.push(error)
-          }
-        }
-        return { outcome: "failed", message: failures.map((e) => safeError(e, token)).join("；").slice(0, 220) }
+        return withAccountLock(stateKey(token), () => checkinCore(getAuth, token))
+      },
+      async action(getAuth, _provider, { id } = {}) {
+        if (id !== "checkin") return { message: "未知操作" }
+        let token = ""
+        try { token = tokenOf(await getAuth()) } catch (error) { return { message: safeError(error) } }
+        if (!token) return { message: "请先配置 ModelScope ms- 访问令牌" }
+        const result = await withAccountLock(stateKey(token), () => checkinCore(getAuth, token))
+        return { message: result.message || result.outcome }
       },
     },
     provider: {
@@ -804,7 +914,8 @@ export const __test = {
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
   readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId,
+  idleWatchSSE, withAccountLock,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
-  REASONING_MODELS, DUPLICATE_CODE, FELL_BACK, starredFile,
+  REASONING_MODELS, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
 }
 export default MsmoliPlusPlugin

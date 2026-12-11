@@ -64,10 +64,11 @@ node --test test/plugin.test.mjs   # 单元（模拟响应，不发真实请求�
 node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生）
 ```
 
-32 项单元测试 + 23 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+40 项单元测试 + 23 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
 
 ## 变更记录
 
+- **0.3.5**：稳定性与功能补全——loader 加 **SSE 空闲看门狗**（45s 无真实 `data:` 事件即中止，keepalive 不算进度）+ **首字节超时**（60s，超时 504、用户取消 499），避免挂死流占满 `maxConcurrency=1` 的唯一出口；usage/checkin/卡片动作按账号**互斥串行**（令牌哈希键控）消除会话轮换竞态；喜欢遇 403 自动重取 CSRF 并重试一次；新增**卡片按钮「立即签到+喜欢」**（`usage.actions`+`auth.action`，`magpie.cardActions===true` 才声明）。
 - **0.3.4**：修复自动喜欢「死功能」——站点按实体永久去重（重复收藏回 400 `10010901002`），静态 8 目标在头一两天后全部撞去重、每日 0 入账。改为：持久化已收藏集合（`modelscope-starred.json`，按令牌哈希键控）+ 从实测可用目录自动挑未收藏目标 + PUT 间隔 1.2s + 把去重码识别为「已收藏、记住并跳过」。日奖励基线改到登录调用之前读取（此前快照在登录后取，永远误报「此前已到账」）。按 usage.jsonl 实测给 5 个会思考的模型声明 `reasoning:true`。目录失败回退给全量实测可用集并打 `magpie.fellBack` 标记 + 成功 10min/失败 30s 缓存与 inflight 去重。上游 429 无 `Retry-After` 时补默认值。清理 legacy `apiId`、config 不再覆盖用户自定义模型条目。
 - **0.3.3**：供应商显示名去掉加号（ModelScope 魔粒）。
 
