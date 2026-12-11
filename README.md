@@ -7,7 +7,7 @@ ModelScope 魔搭魔粒增强插件（Magpie）：模型调用 + 魔粒用量面
 | 能力 | 说明 |
 |---|---|
 | 🗓️ **每日自动登录** | 签到钩子调用 `GET /api/v1/users/login/info`，触发站点每日发放：注册并登录 +200 魔粒、绑定阿里云 +50 魔粒（当日有效，24h 过期） |
-| ❤️ **自动喜欢任务** | 同一签到流程顺手对真实模型执行 `PUT /api/v1/models/<model>/stars`，收藏/喜欢任务 +2 魔粒/次，受站点当日剩余次数（`earn/rules` 的 `today_remain`）与插件开关双重约束 |
+| ❤️ **自动喜欢任务** | 同一签到流程顺手对真实模型执行 `PUT /api/v1/models/<model>/stars`，收藏/喜欢任务 +2 魔粒/次，受站点当日剩余次数（`earn/rules` 的 `today_remain`）与插件开关双重约束；自动从未收藏过的可用��型里挑目标并记住已收藏的，PUT 间隔 1.2s |
 | 📊 **魔粒用量卡片** | 余额、当日入账/支出、今日 API 调用次数、今日还可喜欢次数、最近到期时间 |
 | 🧠 **模型调用** | 官方 OpenAI 兼容 API `https://api-inference.model%73cope.cn/v1`；目录实时读取 `/v1/models`，失败时保留兜底模型 |
 | 🔄 **会话轮换自愈** | ModelScope 会用 `Set-Cookie` 轮换 `m_session_id`（实测：旧令牌立即 401）。插件维护 cookie jar，并把轮换后的令牌回写到账号，宿主重启后仍可用 |
@@ -60,10 +60,16 @@ magpie plugin login msmoli-plus api
 ## 测试
 
 ```powershell
-& 'D:\DSH NEXT\Harness\dsh-home\dsh-runtimes\dsh-next-primary-runtime\dependencies\node\bin\node.exe' --test '.\test\plugin.test.mjs'
+node --test test/plugin.test.mjs   # 单元（模拟响应，不发真实请求）
+node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生）
 ```
 
-17 项单元测试（模拟响应，不发真实请求）；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+32 项单元测试 + 23 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+
+## 变更记录
+
+- **0.3.4**：修复自动喜欢「死功能」——站点按实体永久去重（重复收藏回 400 `10010901002`），静态 8 目标在头一两天后全部撞去重、每日 0 入账。改为：持久化已收藏集合（`modelscope-starred.json`，按令牌哈希键控）+ 从实测可用目录自动挑未收藏目标 + PUT 间隔 1.2s + 把去重码识别为「已收藏、记住并跳过」。日奖励基线改到登录调用之前读取（此前快照在登录后取，永远误报「此前已到账」）。按 usage.jsonl 实测给 5 个会思考的模型声明 `reasoning:true`。目录失败回退给全量实测可用集并打 `magpie.fellBack` 标记 + 成功 10min/失败 30s 缓存与 inflight 去重。上游 429 无 `Retry-After` 时补默认值。清理 legacy `apiId`、config 不再覆盖用户自定义模型条目。
+- **0.3.3**：供应商显示名去掉加号（ModelScope 魔粒）。
 
 ## 官方资料
 

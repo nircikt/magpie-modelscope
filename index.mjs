@@ -1,22 +1,28 @@
-// ModelScope Magicube companion for magpie — v0.3.3
+// ModelScope Magicube companion for magpie — v0.3.4
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
 // models), bounded by the site's own daily caps and rewards reported from the
 // site's own counters.
 
+import { homedir } from "node:os"
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs"
+import { createHash } from "node:crypto"
+import path from "node:path"
+
 const PROVIDER_ID = "msmoli-plus"
 const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.3 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.4 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
 const PAGE_SIZE = 50
 const MAX_PAGES = 8
-const MAX_LIKE_ATTEMPTS = 16
+const MAX_LIKE_ATTEMPTS = 24
+const LIKE_PACING_MS = 1_200
 const AUTH_PATH = "/api/v1/users/login/info"
 const BALANCE_PATH = "/openapi/v1/magicubes/balance"
 const LEDGER_PATH = "/openapi/v1/magicubes/transactions"
@@ -25,6 +31,10 @@ const RATE_PATH = "/api/v1/inference/rate-limit"
 const STARS_PATH = "/api/v1/models/{model}/stars"
 // Measured 2026-12-06: the site's business code for "not signed in".
 const NOT_SIGNED_IN_CODE = "10010101003"
+// Measured 2026-12-11: starring an already-starred model returns this code with
+// "重复操作，请稍后重试。" — it is a permanent per-entity dedupe, not a throttle.
+const DUPLICATE_CODE = "10010901002"
+const FELL_BACK = Symbol.for("magpie.fellBack")
 
 // Models measured usable for this account (2026-12-06, minimal chat call 200):
 // the /v1/models catalog lists far more ids than the account can actually
@@ -54,6 +64,16 @@ const LIVE_MODELS = [
 const LIVE_MODEL_SET = new Set(LIVE_MODELS)
 if (!LIVE_MODEL_SET.has(DEFAULT_MODEL)) LIVE_MODELS.push(DEFAULT_MODEL)
 
+// Models measured emitting reasoning tokens (usage.jsonl, 2026-12-06..11):
+// declaring reasoning:false on these hid the thinking capability from the host.
+const REASONING_MODELS = new Set([
+  "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "Qwen/Qwen3.5-35B-A3B",
+  "Qwen/Qwen3.8-27B",
+  "Qwen/Qwen3.8-Flash-Next",
+  "Qwen/Qwen4-35B-A3B",
+])
+
 // Default like targets: models confirmed live on ModelScope API-Inference
 // (measured 2026-12-06 via /v1/models). Unknown or delisted ids are skipped.
 const DEFAULT_LIKE_MODELS = [
@@ -70,6 +90,7 @@ const DEFAULT_LIKE_MODELS = [
 const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x)
 const numeric = (x) => (typeof x === "number" || (typeof x === "string" && x.trim() !== "")) && Number.isFinite(Number(x))
 const money = (x) => Number(Number(x).toFixed(2))
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function tokenOf(auth) {
   if (auth?.type !== "api" || typeof auth.key !== "string") return ""
@@ -85,10 +106,51 @@ function okEnvelope(body) {
   return code !== undefined && String(code) === "200"
 }
 
+function duplicateOf(body) {
+  if (!isRecord(body)) return false
+  if (String(body.Code ?? body.code ?? "") === DUPLICATE_CODE) return true
+  return /重复操作/.test(String(body.Message ?? body.message ?? ""))
+}
+
+// ── Persisted starred set ────────────────────────────────────────────────
+// The site dedupes stars per entity forever (400 DUPLICATE_CODE on re-star), so
+// a static target list exhausts after a day or two and every later run gains
+// nothing. Remember which models this account already starred and draw fresh
+// targets from the live catalog instead. Keyed by a token hash — never the token.
+const stateDir = () => String(process.env.MODELSCOPE_STATE_DIR ?? "").trim() || path.join(homedir(), ".config", "magpie")
+const starredFile = () => path.join(stateDir(), "modelscope-starred.json")
+const stateKey = (token) => createHash("sha256").update(String(token)).digest("hex").slice(0, 16)
+
+function readStarred(token) {
+  try {
+    const j = JSON.parse(readFileSync(starredFile(), "utf8"))
+    const arr = j?.[stateKey(token)]
+    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : [])
+  } catch {
+    return new Set()
+  }
+}
+
+function markStarred(token, ids) {
+  if (!ids?.length) return
+  const key = stateKey(token)
+  let j = {}
+  try { j = JSON.parse(readFileSync(starredFile(), "utf8")) } catch { j = {} }
+  if (!isRecord(j)) j = {}
+  const prev = Array.isArray(j[key]) ? j[key] : []
+  j[key] = [...new Set([...prev, ...ids])].slice(-2000)
+  try {
+    mkdirSync(stateDir(), { recursive: true })
+    const file = starredFile()
+    const tmp = `${file}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(j), "utf8")
+    renameSync(tmp, file)
+  } catch {
+    // best effort: a failed write only means some targets are retried next run
+  }
+}
+
 // ── Set-Cookie ─────────────────────────────────────────────────────────
-// A parsed Set-Cookie: name, value, and whether it deletes the cookie
-// (Max-Age<=0 or an Expires in the past), which must never be written into the
-// jar as a value: an empty session cookie would erase a working sign-in.
 function parseSetCookie(header) {
   if (typeof header !== "string") return null
   const parts = header.split(";")
@@ -112,10 +174,6 @@ function parseSetCookie(header) {
   return { name, value, deleted }
 }
 
-// cookieJarFrom keeps the site's session cookies for one account. Only a
-// successful, signed-in response may replace m_session_id: measured, a 401 is
-// accompanied by session cookies of its own, and writing those in would
-// destroy a working sign-in.
 function cookieJarFrom(token) {
   const jar = new Map()
   jar.set("m_session_id", token)
@@ -186,10 +244,10 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
 
 // ── Model catalog ──────────────────────────────────────────────────────
 function modelEntry(id, name = id) {
+  const reasoning = REASONING_MODELS.has(id)
   return {
     id,
     name,
-    apiId: id,
     api: { id, url: "", npm: "@ai-sdk/openai-compatible" },
     status: "active",
     variants: {},
@@ -198,7 +256,7 @@ function modelEntry(id, name = id) {
     modalities: { input: ["text"], output: ["text"] },
     capabilities: {
       temperature: true,
-      reasoning: false,
+      reasoning,
       toolcall: true,
       attachment: false,
       input: { text: true, image: false, audio: false, video: false, pdf: false },
@@ -214,13 +272,9 @@ function catalogFrom(payload, liveSet = LIVE_MODEL_SET) {
   for (const row of rows) {
     const id = typeof row?.id === "string" ? row.id.trim() : ""
     if (!id || id.length > 256 || /[\u0000-\u001f\u007f]/.test(id) || catalog[id]) continue
-    // Only expose ids the account can actually reach; everything else in the
-    // catalog is noise ("no provider supported", no-permission models).
     if (!liveSet.has(id)) continue
     catalog[id] = modelEntry(id, typeof row.name === "string" && row.name.trim() ? row.name.trim() : id)
   }
-  // The live set itself is the floor: a catalog that lost every usable id
-  // (a rename, a delisting) must not empty the model list.
   if (!Object.keys(catalog).length) {
     for (const id of liveSet) catalog[id] = modelEntry(id)
   }
@@ -229,10 +283,49 @@ function catalogFrom(payload, liveSet = LIVE_MODEL_SET) {
 }
 
 async function fetchCatalog(fetchImpl = fetch) {
-  // API_BASE already carries /v1; the catalog lives at <base>/models.
   const { response, body } = await requestJson(API_BASE, cookieJarFrom(""), "/models", { fetchImpl })
   if (!response.ok) throw new Error(`ModelScope 模型目录 HTTP ${response.status}`)
   return catalogFrom(body)
+}
+
+// Catalog cache: success 10min, failure 30s, inflight dedupe. The public
+// /models endpoint is account-independent, so one shared entry is enough.
+const CATALOG_OK_TTL = 10 * 60 * 1000
+const CATALOG_FAIL_TTL = 30 * 1000
+let catalogCache = { at: 0, ok: false, data: null }
+let catalogInflight = null
+function resetCatalogCache() { catalogCache = { at: 0, ok: false, data: null }; catalogInflight = null }
+
+async function cachedCatalog(fetchImpl = fetch) {
+  const now = Date.now()
+  if (catalogCache.ok && catalogCache.data && now - catalogCache.at < CATALOG_OK_TTL) return catalogCache.data
+  // Within the failure TTL, keep reporting the fallback AS a failure so the host
+  // marks fellBack every time and never caches the floor as a live success.
+  if (!catalogCache.ok && catalogCache.data && now - catalogCache.at < CATALOG_FAIL_TTL) {
+    throw Object.assign(new Error("ModelScope 模型目录暂不可用（短缓存回退）"), { fallback: catalogCache.data })
+  }
+  if (catalogInflight) return catalogInflight
+  catalogInflight = (async () => {
+    try {
+      const data = await fetchCatalog(fetchImpl)
+      catalogCache = { at: Date.now(), ok: true, data }
+      return data
+    } catch (error) {
+      const data = liveFallback()
+      catalogCache = { at: Date.now(), ok: false, data }
+      throw Object.assign(error, { fallback: data })
+    } finally {
+      catalogInflight = null
+    }
+  })()
+  return catalogInflight
+}
+
+function liveFallback() {
+  const catalog = {}
+  for (const id of LIVE_MODEL_SET) catalog[id] = modelEntry(id)
+  if (!catalog[DEFAULT_MODEL]) catalog[DEFAULT_MODEL] = modelEntry(DEFAULT_MODEL)
+  return catalog
 }
 
 // ── Usage data ─────────────────────────────────────────────────────────
@@ -346,7 +439,7 @@ async function readLedger(site, jar, first, fetchImpl) {
   const pageSize = Math.max(1, Math.min(PAGE_SIZE, advertisedPageSize))
   let page = 1
   let partial = false
-  while (records.length < (total ?? pageSize) && records.length >= pageSize) {
+  while (records.length < (total ?? Infinity) && records.length >= pageSize) {
     if (page >= MAX_PAGES) { partial = true; break }
     page++
     const next = await requestJson(site, jar, `${LEDGER_PATH}?page=${page}&page_size=${pageSize}`, { fetchImpl })
@@ -356,13 +449,10 @@ async function readLedger(site, jar, first, fetchImpl) {
     if (nextData.records.length < pageSize) break
   }
   if (total !== null && records.length < total) partial = true
+  if (total === null && records.length >= pageSize && page >= MAX_PAGES) partial = true
   return { body: { ...first.body, data: { ...firstData, records } }, partial }
 }
 
-// unauthorizedOf is deliberately narrow: only a 401 or the site's own
-// "not signed in" business code counts. A 403 (CSRF/risk control), a 429 or a
-// 5xx is not evidence about the sign-in, and treating it as one would have the
-// host clear a working account.
 function unauthorizedOf(got) {
   if (!got?.response) return false
   if (got.response.status === 401) return true
@@ -403,9 +493,26 @@ async function readRules(site, jar, fetchImpl) {
   return ruleMapOf(result.body)
 }
 
+const validModelId = (m) => /^[A-Za-z0-9][\w.-]+\/[\w.-]+$/.test(m)
+
+// likeCandidates builds a fresh-target pool: explicit user override first,
+// otherwise the live catalog union the measured live set, minus everything this
+// account already starred. Live-set ids are preferred (known reachable).
+async function likeCandidates(opts, starred, fetchImpl) {
+  const override = listOf(optionOf(opts.input, "like_models", null), null)
+  if (override) return override.filter((m) => validModelId(m) && !starred.has(m))
+  let catalogIds = []
+  try { catalogIds = Object.keys(await cachedCatalog(fetchImpl)) } catch { catalogIds = [] }
+  const pool = [...new Set([...LIVE_MODELS, ...catalogIds])]
+  return pool.filter((m) => validModelId(m) && !starred.has(m))
+}
+
 async function runTasks(site, jar, opts, fetchImpl) {
   const parts = []
   const startToken = jar.token
+  // Baseline BEFORE the login call: login/info itself triggers the daily grant,
+  // so a snapshot taken after it can never show this run's gain.
+  const baseline = (await readRules(site, jar, fetchImpl).catch(() => null)) || new Map()
   // ① sign-in: login/info both records the daily login and issues csrf cookies.
   let login
   try {
@@ -420,51 +527,56 @@ async function runTasks(site, jar, opts, fetchImpl) {
     return { outcome: "failed", message: `每日登录失败：HTTP ${login.response.status}` }
   }
 
-  const before = (await readRules(site, jar, fetchImpl).catch(() => null)) || new Map()
+  const before = (await readRules(site, jar, fetchImpl).catch(() => null)) || baseline
 
-  // ② auto likes: bounded by the site's remaining count and the option, and
-  //    counted from the site's own reward counter rather than from HTTP 200s.
+  // ② auto likes: bounded by the site's remaining count and the option, counted
+  //    from the site's own reward counter, paced, and drawing fresh targets so a
+  //    static list does not exhaust into permanent 400 "重复操作".
   const want = Math.max(0, Math.floor(Number(optionOf(opts.input, "auto_likes", 5)) || 0))
   let likeGain = null
   let attempts = 0
   let skipped = 0
+  let already = 0
   if (want > 0) {
     const likeRule = before.get("interaction_like")
     const remain = likeRule && numeric(likeRule.today_remain) ? Number(likeRule.today_remain) : null
-    const models = listOf(optionOf(opts.input, "like_models", null), DEFAULT_LIKE_MODELS)
     const budget = remain === null ? want : Math.min(want, remain)
     if (budget <= 0) {
       parts.push(remain === 0 ? "今日喜欢次数已用完" : "今日无可用喜欢次数")
     } else {
-      const limit = Math.min(MAX_LIKE_ATTEMPTS, budget + 4)
+      const starred = readStarred(startToken)
+      const candidates = await likeCandidates(opts, starred, fetchImpl)
+      const limit = Math.min(MAX_LIKE_ATTEMPTS, budget + 8)
+      const newly = []
       let done = 0
-      for (const model of models) {
+      for (const model of candidates) {
         if (done >= budget || attempts >= limit) break
-        if (!/^[A-Za-z0-9][\w.-]+\/[\w.-]+$/.test(model)) continue
+        if (attempts > 0) await sleep(LIKE_PACING_MS)
         attempts++
         try {
           const res = await requestJson(site, jar, STARS_PATH.replace("{model}", model), {
             method: "PUT", body: {}, fetchImpl, allowSession: true,
           })
-          if (res.response.status === 401) {
+          if (unauthorizedOf(res)) {
             parts.push("喜欢接口返回未登录，已停止")
             break
           }
-          if (res.response.ok && okEnvelope(res.body)) done++
+          if (res.response.ok && okEnvelope(res.body)) { done++; newly.push(model) }
+          else if (duplicateOf(res.body)) { already++; newly.push(model) }
           else skipped++
         } catch {
           skipped++
         }
       }
+      markStarred(startToken, newly)
+      if (!candidates.length) parts.push("可用喜欢目标已用完（可在选项里补充 like_models）")
     }
   }
 
   const after = (await readRules(site, jar, fetchImpl).catch(() => null)) || null
-  // ③ Report only what the site's counters show. Before today's sign-in has
-  //    landed there is no number to claim; after it, each rule's own amount is
-  //    used, so an account without an Aliyun binding never sees "+50".
+  // ③ Report only what the site's counters show, against the pre-login baseline.
   const dailyKeys = ["daily_active", "aliyun_bindlogin"]
-  const dailyBefore = dailyKeys.reduce((sum, key) => sum + (earnedOf(before.get(key)) ?? 0), 0)
+  const dailyBefore = dailyKeys.reduce((sum, key) => sum + (earnedOf(baseline.get(key)) ?? 0), 0)
   const dailyAfter = after ? dailyKeys.reduce((sum, key) => sum + (earnedOf(after.get(key)) ?? 0), 0) : null
   const likeAfter = after?.get("interaction_like")
   const likeBeforeUsed = before.get("interaction_like")
@@ -483,7 +595,8 @@ async function runTasks(site, jar, opts, fetchImpl) {
   }
   if (likeGain !== null) {
     if (likeGain > 0) parts.push(`自动喜欢入账 ${likeGain} 次（约 ${money(likeGain * (Number(likeAfter?.amount) || 2))} 魔粒）`)
-    else if (attempts > 0) parts.push(`自动喜欢 ${attempts} 次未增加入账（目标可能已收藏过）`)
+    else if (already > 0) parts.push(`自动喜欢 ${already} 个目标已收藏过，已跳过并记住`)
+    else if (attempts > 0) parts.push(`自动喜欢 ${attempts} 次未增加入账`)
     else parts.push("今日喜欢次数已用完")
   }
   if (skipped > 0) parts.push(`跳过 ${skipped} 个不可用模型`)
@@ -491,9 +604,6 @@ async function runTasks(site, jar, opts, fetchImpl) {
   return { outcome: "claimed", message: parts.join("；"), rotated: jar.token !== startToken ? jar.token : "" }
 }
 
-// readSiteData reads one account's numbers. Requests are sequential on purpose:
-// the site rotates m_session_id, so two in flight at once can answer 401 with
-// different session values and look like a refused sign-in.
 async function readSiteData(token, fetchImpl = fetch) {
   if (!token) throw Object.assign(new Error("缺少 ModelScope 访问令牌"), { signIn: "expired" })
   const failures = []
@@ -503,8 +613,6 @@ async function readSiteData(token, fetchImpl = fetch) {
     try {
       const balance = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
       if (unauthorizedOf(balance)) {
-        // One retry after a sign-in touch: the token may have been rotated by
-        // an earlier session and the login call hands back the fresh value.
         const retry = await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true }).catch(() => null)
         if (retry && !unauthorizedOf(retry)) {
           const again = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
@@ -553,15 +661,17 @@ function errorResponse(message) {
 // ── Plugin ─────────────────────────────────────────────────────────────
 async function MsmoliPlusPlugin(input = {}) {
   const client = input?.client
-  // A rotated m_session_id is only persisted after it proves itself: measured,
-  // the rotated value still authenticates inference (chat/completions 200), but
-  // a future rotation that is not an `ms-` key, or does not work, must never
-  // overwrite the sign-in.
   const persistRotation = async (getAuth, token) => {
-    if (!client?.auth?.set || !token || !/^ms-[A-Za-z0-9._-]{8,}$/.test(token)) return false
+    if (!client?.auth?.set || !token || !/^ms-[\x21-\x7e]{8,}$/.test(token)) return false
     try {
-      const { response } = await requestJson("https://model\u0073cope.cn", cookieJarFrom(token), BALANCE_PATH, { fetchImpl: fetch })
-      if (!response.ok) return false
+      // Validate on whichever supported site accepts it (a .ai account's rotated
+      // token is not valid on .cn, and vice versa).
+      let ok = false
+      for (const site of SITES) {
+        const { response } = await requestJson(site, cookieJarFrom(token), BALANCE_PATH, { fetchImpl: fetch })
+        if (response.ok) { ok = true; break }
+      }
+      if (!ok) return false
       const auth = await getAuth()
       if (!auth || auth.type !== "api" || auth.key === token) return false
       await client.auth.set({ ...auth, key: token })
@@ -575,12 +685,14 @@ async function MsmoliPlusPlugin(input = {}) {
     config(config) {
       if (!isRecord(config.provider)) config.provider = {}
       const previous = isRecord(config.provider[PROVIDER_ID]) ? config.provider[PROVIDER_ID] : {}
+      const previousModels = isRecord(previous.models) ? previous.models : {}
       config.provider[PROVIDER_ID] = {
         ...previous,
         name: previous.name || PROVIDER_NAME,
         npm: "@ai-sdk/openai-compatible",
         api: API_BASE,
-        models: { ...(isRecord(previous.models) ? previous.models : {}), [DEFAULT_MODEL]: modelEntry(DEFAULT_MODEL) },
+        // ??= per model: never overwrite a user-customized entry.
+        models: { [DEFAULT_MODEL]: modelEntry(DEFAULT_MODEL), ...previousModels },
       }
     },
     auth: {
@@ -590,13 +702,13 @@ async function MsmoliPlusPlugin(input = {}) {
         {
           key: "auto_likes",
           label: "自动喜欢",
-          description: "每日自动给模型点喜欢（收藏/喜欢任务，约 2 魔粒/次，站点上限 10 次/天；以站点剩余次数为准）。",
+          description: "每日自动给模型点喜欢（收藏/喜欢任务，约 2 魔粒/次，站点上限 10 次/天；以站点剩余次数为准）。已收藏过的目标会被记住并跳过。",
           default: 5,
         },
         {
           key: "like_models",
           label: "喜欢目标模型",
-          description: "英文逗号分隔的 ModelScope 模型 ID 列表；站点下线或已收藏的会被跳过。",
+          description: "英文逗号分隔的 ModelScope 模型 ID 列表；留空则自动从实测可用目录里挑未收藏过的模型。",
           default: "",
         },
       ],
@@ -623,7 +735,15 @@ async function MsmoliPlusPlugin(input = {}) {
             const headers = new Headers(reqInput instanceof Request ? reqInput.headers : undefined)
             new Headers(init.headers).forEach((value, key) => headers.set(key, value))
             headers.set("Authorization", `Bearer ${token}`)
-            return fetch(reqInput, { ...init, headers })
+            const response = await fetch(reqInput, { ...init, headers })
+            // Upstream 429 carries no Retry-After (measured 2026-12-11); the
+            // gateway needs one to back off instead of hammering a spent account.
+            if (response.status === 429 && !response.headers.get("retry-after")) {
+              const h = new Headers(response.headers)
+              h.set("retry-after", "30")
+              return new Response(response.body, { status: response.status, statusText: response.statusText, headers: h })
+            }
+            return response
           },
         }
       },
@@ -665,8 +785,14 @@ async function MsmoliPlusPlugin(input = {}) {
       id: PROVIDER_ID,
       async models(_provider, { auth } = {}) {
         if (auth && !tokenOf(auth)) return { [DEFAULT_MODEL]: modelEntry(DEFAULT_MODEL) }
-        try { return await fetchCatalog() }
-        catch { return { [DEFAULT_MODEL]: modelEntry(DEFAULT_MODEL) } }
+        try {
+          return await cachedCatalog()
+        } catch (error) {
+          // Full measured live set as fallback, marked so the host knows the
+          // vendor was not reached (and does not cache it as a success).
+          const fallback = error?.fallback || liveFallback()
+          return Object.assign(fallback, { [FELL_BACK]: true })
+        }
       },
     },
   }
@@ -674,9 +800,11 @@ async function MsmoliPlusPlugin(input = {}) {
 
 // Object export only: magpie treats exported functions as plugin entry points.
 export const __test = {
-  tokenOf, okEnvelope, catalogFrom, todayCN, datePart, parseBeijingTime,
+  tokenOf, okEnvelope, duplicateOf, catalogFrom, todayCN, datePart, parseBeijingTime,
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
-  listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf,
+  listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
+  readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
+  REASONING_MODELS, DUPLICATE_CODE, FELL_BACK, starredFile,
 }
 export default MsmoliPlusPlugin

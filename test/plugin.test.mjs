@@ -159,16 +159,25 @@ test("runTasks reports rewards from the site's counters, not from HTTP 200s", as
   const { fetchImpl, calls } = fakeSite({
     login: () => json({ success: true, data: {} }, 200, { "Set-Cookie": "csrf_token=x; Path=/" }),
     rules: (n) => n === 1
+      // baseline (pre-login): daily not yet granted, 2 likes already used today
       ? json({ success: true, data: [
           { rule_key: "daily_active", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 200 },
           { rule_key: "aliyun_bindlogin", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 50 },
           { rule_key: "interaction_like", today_used: 2, today_remain: 2, amount: 2 },
         ] })
-      : json({ success: true, data: [
-          { rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 },
-          { rule_key: "aliyun_bindlogin", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 50 },
-          { rule_key: "interaction_like", today_used: 4, today_remain: 0, amount: 2 },
-        ] }),
+      : n === 2
+        // post-login, pre-likes: the login grant landed, likes still at 2
+        ? json({ success: true, data: [
+            { rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 },
+            { rule_key: "aliyun_bindlogin", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 50 },
+            { rule_key: "interaction_like", today_used: 2, today_remain: 2, amount: 2 },
+          ] })
+        // after likes: 4 used
+        : json({ success: true, data: [
+            { rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 },
+            { rule_key: "aliyun_bindlogin", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 50 },
+            { rule_key: "interaction_like", today_used: 4, today_remain: 0, amount: 2 },
+          ] }),
     stars: () => json({ Code: 200, Success: true }),
   })
   const result = await runTasks(SITE, jar, { input: { magpie: { option: (p, k) => (k === "auto_likes" ? 5 : null) } } }, fetchImpl)
@@ -298,4 +307,125 @@ test("checkin never writes back a rotation that fails to authenticate", async ()
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+// ── v0.3.4 regression: dead like feature, reasoning, fallback, 429, ordering ──
+import { mkdtempSync, rmSync, readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import nodePath from "node:path"
+const STATE_TMP = mkdtempSync(nodePath.join(tmpdir(), "msmoli-test-"))
+process.env.MODELSCOPE_STATE_DIR = STATE_TMP
+const { duplicateOf, modelEntry, REASONING_MODELS, FELL_BACK, resetCatalogCache, markStarred, readStarred, likeCandidates } = __test
+
+test("duplicateOf recognizes the already-starred business code and text", () => {
+  assert.equal(duplicateOf({ Code: 10010901002, Message: "重复操作，请稍后重试。" }), true)
+  assert.equal(duplicateOf({ Code: 200, Message: "重复操作" }), true)
+  assert.equal(duplicateOf({ Code: 200, Success: true }), false)
+  assert.equal(duplicateOf(null), false)
+})
+
+test("modelEntry declares reasoning only for measured reasoning models", () => {
+  for (const id of REASONING_MODELS) assert.equal(modelEntry(id).capabilities.reasoning, true, id)
+  assert.equal(modelEntry("ZhipuAI/GLM-5.2").capabilities.reasoning, false)
+  assert.equal(modelEntry("Qwen/Qwen3.5-35B-A3B").capabilities.reasoning, true)
+  // apiId legacy field is gone; api.id carries the upstream id
+  assert.equal(modelEntry("Qwen/Qwen3.5-35B-A3B").apiId, undefined)
+  assert.equal(modelEntry("Qwen/Qwen3.5-35B-A3B").api.id, "Qwen/Qwen3.5-35B-A3B")
+})
+
+test("runTasks skips already-starred targets, remembers them, and still counts fresh ones", async () => {
+  const jar = cookieJarFrom("ms-test-token")
+  const starredCalls = []
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith("/api/v1/users/login/info")) return json({ success: true }, 200, { "Set-Cookie": "csrf_token=x; Path=/" })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_used: 0, today_remain: 5, amount: 2 }] })
+    if (url.includes("/stars")) {
+      const id = decodeURIComponent(url.split("/models/")[1].split("/stars")[0])
+      starredCalls.push(id)
+      // first candidate already starred → 400 duplicate; the rest succeed
+      if (starredCalls.length === 1) return json({ Code: 10010901002, Message: "重复操作，请稍后重试。", Success: false }, 400)
+      return json({ Code: 200, Success: true, Data: { Stars: 1 } })
+    }
+    if (url.endsWith("/models")) return json({ data: [] })
+    return json({ success: true, data: {} })
+  }
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: (p, k) => (k === "auto_likes" ? 3 : null) } } }, fetchImpl)
+  assert.equal(result.outcome, "claimed")
+  assert.match(result.message, /已收藏过/)
+  // 3 rewards wanted: 1 duplicate skipped + 3 fresh successes = 4 PUTs
+  assert.equal(starredCalls.length, 4)
+  const remembered = readStarred("ms-test-token")
+  for (const id of starredCalls) assert.ok(remembered.has(id), `remembered ${id}`)
+})
+
+test("likeCandidates excludes previously starred models", async () => {
+  markStarred("ms-pool-token", ["Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3.8-27B"])
+  const starred = readStarred("ms-pool-token")
+  const fetchImpl = async () => json({ data: [] })
+  const pool = await likeCandidates({ input: {} }, starred, fetchImpl)
+  assert.ok(!pool.includes("Qwen/Qwen3.5-35B-A3B"))
+  assert.ok(!pool.includes("Qwen/Qwen3.8-27B"))
+  assert.ok(pool.length > 0)
+})
+
+test("provider.models marks fellBack and returns the full live set when the catalog is unreachable", async () => {
+  resetCatalogCache()
+  const plugin = await pluginFactory({})
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error("network down") }
+  try {
+    const models = await plugin.provider.models(null, { auth: { type: "api", key: "ms-test-token" } })
+    assert.equal(models[FELL_BACK], true)
+    assert.ok(Object.keys(models).length >= __test.LIVE_MODELS.length - 1)
+    assert.ok(models["Qwen/Qwen3.5-35B-A3B"])
+  } finally {
+    globalThis.fetch = originalFetch
+    resetCatalogCache()
+  }
+})
+
+test("loader.fetch adds Retry-After to a 429 that lacks one, and keeps an existing one", async () => {
+  const plugin = await pluginFactory({})
+  const hook = await plugin.auth.loader(async () => ({ type: "api", key: "ms-test-token" }))
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: "insufficient balance" } }), { status: 429, headers: { "Content-Type": "application/json" } })
+  try {
+    const r = await hook.fetch(`${API_BASE}/chat/completions`, { method: "POST", body: "{}" })
+    assert.equal(r.status, 429)
+    assert.equal(r.headers.get("retry-after"), "30")
+  } finally { globalThis.fetch = originalFetch }
+  globalThis.fetch = async () => new Response("x", { status: 429, headers: { "Retry-After": "7" } })
+  try {
+    const r = await hook.fetch(`${API_BASE}/chat/completions`, { method: "POST", body: "{}" })
+    assert.equal(r.headers.get("retry-after"), "7")
+  } finally { globalThis.fetch = originalFetch }
+})
+
+test("daily gain is attributed to this run when login triggers the grant (baseline before login)", async () => {
+  const jar = cookieJarFrom("ms-test-token")
+  let rulesCalls = 0
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/login/info")) return json({ success: true })
+    if (url.endsWith("/earn/rules")) {
+      rulesCalls++
+      // baseline (call 1) pre-grant; every later call shows the grant landed
+      const earned = rulesCalls === 1 ? 0 : 200
+      return json({ success: true, data: [{ rule_key: "daily_active", today_used: rulesCalls === 1 ? 0 : 1, today_remain: rulesCalls === 1 ? 1 : 0, today_earned_amount: earned, amount: 200 }] })
+    }
+    return json({ success: true, data: {} })
+  }
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: () => 0 } } }, fetchImpl)
+  assert.match(result.message, /今日登录奖励到账 200 魔粒/)
+})
+
+test("config does not overwrite a user-customized default model entry", async () => {
+  const plugin = await pluginFactory({})
+  const config = { provider: { [PROVIDER_ID]: { models: { [__test.DEFAULT_MODEL]: { name: "我的别名", limit: { context: 999 } } } } } }
+  plugin.config(config)
+  assert.equal(config.provider[PROVIDER_ID].models[__test.DEFAULT_MODEL].name, "我的别名")
+})
+
+test("cleanup temp state dir", () => {
+  rmSync(STATE_TMP, { recursive: true, force: true })
+  assert.ok(true)
 })

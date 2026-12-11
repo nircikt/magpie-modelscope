@@ -1,0 +1,71 @@
+// Delivery self-check: dynamic-import truth assertions + manifest/icon validity
+// + no local paths / real tokens in shipped source. Run: node scripts/check.mjs
+import { readFileSync, readdirSync, statSync } from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+let pass = 0, fail = 0
+const ok = (name, cond) => { if (cond) { pass++; console.log("  ✓", name) } else { fail++; console.log("  ✗", name) } }
+
+const mod = await import("../index.mjs")
+const factory = mod.default
+const T = mod.__test
+const plugin = await factory({})
+
+console.log("contract:")
+ok("single default factory export", typeof factory === "function")
+ok("config is function", typeof plugin.config === "function")
+ok("auth.loader is function", typeof plugin.auth?.loader === "function")
+ok("auth.usage is function", typeof plugin.auth?.usage === "function")
+ok("auth.checkin is function", typeof plugin.auth?.checkin === "function")
+ok("provider.models is function", typeof plugin.provider?.models === "function")
+ok("provider id stable", plugin.provider.id === "msmoli-plus" && plugin.auth.provider === "msmoli-plus")
+ok("maxConcurrency 1", plugin.auth.maxConcurrency === 1)
+ok("api method present", plugin.auth.methods?.[0]?.type === "api")
+
+console.log("config static model (unlogged):")
+const cfg = { provider: {} }
+plugin.config(cfg)
+const entry = cfg.provider["msmoli-plus"]
+ok("static model present without login", !!entry.models[T.DEFAULT_MODEL])
+ok("api base official origin", new URL(entry.api).origin === "https://api-inference.modelscope.cn")
+ok("modalities + capabilities both shaped", !!entry.models[T.DEFAULT_MODEL].modalities && !!entry.models[T.DEFAULT_MODEL].capabilities)
+ok("reasoning declared for measured model", T.modelEntry("Qwen/Qwen4-35B-A3B").capabilities.reasoning === true)
+ok("no legacy apiId field", T.modelEntry(T.DEFAULT_MODEL).apiId === undefined)
+
+console.log("loader truth:")
+const hook = await plugin.auth.loader(async () => ({ type: "api", key: "ms-check-token" }))
+ok("loader baseURL", hook.baseURL === T.API_BASE)
+const orig = globalThis.fetch
+let seenAuth = ""
+globalThis.fetch = async (_i, init) => { seenAuth = new Headers(init.headers).get("authorization"); return new Response("ok", { status: 200 }) }
+try {
+  await hook.fetch(`${T.API_BASE}/chat/completions`, { method: "POST", body: "{}" })
+  ok("loader injects bearer", seenAuth === "Bearer ms-check-token")
+  const blocked = await hook.fetch("https://evil.invalid/x", {})
+  ok("loader blocks foreign host", blocked.status === 403)
+} finally { globalThis.fetch = orig }
+
+console.log("manifest:")
+const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
+ok("type module", pkg.type === "module")
+ok("main == exports", pkg.main === pkg.exports)
+ok("icon present", typeof pkg.magpie?.icon === "string" && pkg.magpie.icon.length > 0)
+ok("version semver", /^\d+\.\d+\.\d+$/.test(pkg.version))
+
+console.log("source hygiene:")
+const shipped = ["index.mjs", "package.json", "README.md", "tasks.html"]
+let leak = false, localPath = false
+for (const f of shipped) {
+  const p = path.join(root, f)
+  if (!statSync(p).isFile()) continue
+  const text = readFileSync(p, "utf8")
+  if (/ms-[A-Za-z0-9._-]{16,}/.test(text)) leak = true
+  if (/C:\\Users|D:\\DSH|\/Users\/c/.test(text)) localPath = true
+}
+ok("no real token literal in shipped source", !leak)
+ok("no local machine path in shipped source", !localPath)
+
+console.log(`\ncheck: ${pass} passed, ${fail} failed`)
+process.exit(fail ? 1 : 0)
