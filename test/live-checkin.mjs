@@ -7,9 +7,9 @@ import pluginFactory from "../index.mjs"
 
 const authPath = join(homedir(), ".config", "magpie", "plugin-auth.json")
 const auth = JSON.parse(readFileSync(authPath, "utf8").replace(/^\uFEFF/, ""))
-const account = auth.msmoli
+const account = auth["msmoli-plus"] ?? auth.msmoli
 if (!account || account.type !== "api" || typeof account.key !== "string") {
-  console.error("no msmoli api account found")
+  console.error("no msmoli-plus api account found")
   process.exit(2)
 }
 const token = account.key.trim()

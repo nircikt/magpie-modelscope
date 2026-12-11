@@ -25,7 +25,7 @@ def load(path):
 def accounts():
     rows = load(CONFIG / "plugin-auth.json")
     return [(name, auth) for name, auth in rows.items()
-            if name == "msmoli" or name.startswith("msmoli#")]
+            if name in ("msmoli-plus", "msmoli") or name.startswith(("msmoli-plus#", "msmoli#"))]
 
 def inventory():
     for name, auth in accounts():
@@ -45,7 +45,7 @@ def inventory():
 def probe():
     rows = accounts()
     if not rows:
-        print("No existing msmoli account; authenticated integration remains pending.")
+        print("No existing msmoli-plus account; authenticated integration remains pending.")
         return
     token = rows[0][1].get("key", "")
     if not isinstance(token, str) or not token.startswith("ms-"):

@@ -29,7 +29,7 @@ magpie plugin login msmoli-plus api
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `auto_likes` | `5` | 每日自动喜欢次数（0 = 关闭）；站点当日剩余不足时取较小值 |
-| `like_models` | 内置 8 个线上模型 | 英文逗号分隔的模型 ID 列表，如 `Qwen/Qwen3.5-35B-A3B,Qwen/Qwen3.8-27B`；已下线的会被跳过 |
+| `like_models` | 留空＝自动目标池 | 英文逗号分隔的模型 ID 列表，如 `Qwen/Qwen3.5-35B-A3B,Qwen/Qwen3.8-27B`；重复项自动去重，已下线/已收藏的会被跳过。留空时按「站点模型池（`dolphin/models`，失败回退推理目录）＋内置 18 个线上模型＋8 个种子目标」去掉本账号已收藏后的顺序取用 |
 
 ## 实测证据（2026-12-06，真实账号）
 
@@ -64,9 +64,11 @@ node --test test/plugin.test.mjs   # 单元（模拟响应，不发真实请求�
 node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生）
 ```
 
-133 项单元测试 + 35 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+136 项单元测试 + 36 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
 
 ## 变更记录
+
+- **0.3.15**：第十轮收尾（契约面与交付物）：① `tasks.html` 说明原先声称「不会替你点赞、收藏」，与插件实际提供的 `auto_likes` 自动收藏功能矛盾，改为如实描述（用本人令牌触发同一次登录、按选项对真实公开模型收藏、受站点当日上限约束、不邀请不发布不造假）；② 任务页 `localStorage` 存到 `null`/数组时不再抛错白屏；③ `auth.action` 现在把宿主的 `signal` 透传进任务运行，卡片被取消后不再后台继续收藏；④ `auth.checkin` 读凭据失败改为 `failed`（原 `ineligible` 会让宿主以为账号不具备签到资格而不再提供入口）；⑤ 实机脚本 `live-usage.mjs`/`live-checkin.mjs`/`tools/research.py` 仍读改名前的 `msmoli` 账号键，改为优先 `msmoli-plus`；⑥ README 的 `like_models` 默认值说明与真实目标池构造对齐；⑦ 交付自检的令牌卫生扫描新增「运行时形状」一路（按运行时接受的 printable-ASCII 类与 8 位下限扫非测试交付物，正则源文本按元字符排除），补齐原扫描 charset/长度窄于运行时接受面的缺口。新增 3 项回归测试（136 项全绿，36 项自检全绿）。
 
 - **0.3.14**：第十轮穷尽式自检（主代理逐行通读 + 三路子代理深审），修复 15 处确证缺陷：① **轮换丢收藏历史**：`markStarred` 迁移不再被「本轮有新收藏」门控——`auto_likes=0` 或当日额度用完时仍会轮换会话，历史必须跟随宿主保留的令牌，否则下一轮把已收藏目标全部重 PUT。② **usage 失败路径锁外写回**：`persistRotation` 移入 `lockAndRefresh` 回调内（成功与失败两条路径），排队的并发调用不再读到已作废的旧令牌而误报 `signIn:"expired"`。③ **写回覆盖用户新凭据**：`persistRotation` 增加 `expected` 守卫，校验窗口内用户换号/重登不再被静默改回旧账号的轮换值。④ **登录态复核���输失败被当拒绝**：`readSiteData` 中 login/info 复核超时/网络错/非 JSON 属不确定证据，不再计入「两站都拒绝」而误登出健康账号。⑤ **校验把 403/风控 200 当死号**：403（CSRF/风控，`runTasks` 本就会刷新重试）与非鉴权类 200 失败信封不再判定为确定性拒绝，避免丢弃活轮换。⑥ **status 工具失败丢轮换**：与 usage/checkinCore 对齐，在锁内持久化失败前已落地的轮换。⑦ **校验不可取消**：`persistRotation` 接收 `fetchImpl`/`signal`，工具路径透传 `ctx.abort`，取消后不再持锁发站点请求（原先最坏 3 hop×2 站×10s 超过宿主 55s 窗口）。⑧ **hop 上限边界写回未校验值**：第 3 跳仍轮换时直接放弃写回，不再把任何站点都没确认过的候选存进凭据。⑨ **会话门控弱于写回门控**：jar 吸收 `m_session_id` 改用与写回完全一致的形状，畸形值不再污染整轮请求。⑩ **令牌有效性三处分裂**：`tokenOf`/`readStoredAuth`/写回统一同一形状，聊天可用的 key 不再让工具报「未登录」。⑪ **checkin/action 裸 rejection**：hop 上限或意外抛错改为契约对象 `{outcome:"failed",message}`。⑫ **csrf 显式清除被忽略**：删除语义现在真正清掉 jar 里的旧 csrf（空值 + 正 Max-Age 按 RFC 6265 保留）。⑬ **熔断误伤健康站点**：模型级 4xx（下架/无权限）不再累加站点故障计��，不再误报「站点暂时不可用」；目标池耗尽但站点仍有剩余次数时不再谎报「今日喜欢次数已用完」。⑭ **口径与去重**：`used%` 与 `amount/limit` 使用同一分母；`like_models` 覆盖列表去重；无 id 的整行兜底键只跨页去重，同页两笔合法同额奖励不再被合并少计。⑮ **状态文件与锁泄漏**：`markStarred` 失败清理 tmp、按键数剪枝（保留最近 32 键），账号锁 settle 后回收。⑯ **传输层五处**：`Content-Length` 超限预检也取消响应体（不再把连接挂到 GC）；`Origin` 按 RFC 6454 只发 `scheme://host`（目录请求原先带 `/v1` 路径）；目录有效性门与 `catalogFrom` 同样按 trim 后的 id 判定（带空白的可用目录不再被当故障）；`mergeSignals` 回退分支在合并 abort 后摘除监听器；`DEFAULT_MODEL` 兜底同时补进 `LIVE_MODEL_SET`。新增 23 项回归测试（133 项全绿），其中 3 项经变异测试确认能捕获修复前缺陷。
 

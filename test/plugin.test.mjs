@@ -319,6 +319,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import nodePath from "node:path"
 import { getEventListeners } from "node:events"
+import { fileURLToPath } from "node:url"
 const STATE_TMP = mkdtempSync(nodePath.join(tmpdir(), "msmoli-test-"))
 process.env.MODELSCOPE_STATE_DIR = STATE_TMP
 const { duplicateOf, modelEntry, REASONING_MODELS, FELL_BACK, resetCatalogCache, markStarred, readStarred, likeCandidates } = __test
@@ -2018,6 +2019,50 @@ test("the mergeSignals fallback detaches its listeners once the merged abort fir
     assert.equal(merged.aborted, true)
     assert.equal(getEventListeners(b.signal, "abort").length, 0, "our listener must not stay on the caller's signal")
   } finally { AbortSignal.any = any }
+})
+
+test("the card action honours the host abort instead of liking in the background", async () => {
+  R10.resetCatalogCache()
+  const authFile = nodePath.join(STATE_TMP, "plugin-auth-r10-action.json")
+  writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: "ms-" + "r10-action-token" } }), "utf8")
+  const prevFile = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = authFile
+  const orig = globalThis.fetch
+  let puts = 0
+  globalThis.fetch = async (url, init = {}) => {
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 10, today_used: 0, amount: 2 }] })
+    if (url.includes("/stars") && init?.method === "PUT") { puts++; return r8json({ Code: 200, Success: true }) }
+    if (url.includes("/dolphin/models")) return r8json({ Success: true, Data: { Model: { Models: [{ Path: "o", Name: "Qwen/Qwen3.8-27B" }] } } })
+    return r8json({ success: true, data: {} })
+  }
+  try {
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 3 : k === "like_models" ? "Qwen/Qwen3.8-27B" : null) } })
+    const ctrl = new AbortController()
+    ctrl.abort()
+    await plugin.auth.action(async () => ({ type: "api", key: "ms-" + "r10-action-token" }), null, { id: "checkin", signal: ctrl.signal })
+    assert.equal(puts, 0, "a dismissed card must not keep starring models")
+    await plugin.auth.action(async () => ({ type: "api", key: "ms-" + "r10-action-token" }), null, { id: "checkin" })
+    assert.ok(puts > 0, "without an abort the action still does its work")
+  } finally {
+    globalThis.fetch = orig
+    R10.resetCatalogCache()
+    if (prevFile === undefined) delete process.env.MODELSCOPE_AUTH_FILE
+    else process.env.MODELSCOPE_AUTH_FILE = prevFile
+  }
+})
+
+test("a broken credential store is a failed checkin, not an ineligible account", async () => {
+  const plugin = await pluginFactory({})
+  const r = await plugin.auth.checkin(async () => { throw new Error("auth store unreadable") })
+  assert.equal(r.outcome, "failed")
+  assert.match(r.message, /auth store unreadable/)
+})
+
+test("the task page describes what the plugin actually does and survives null storage", () => {
+  const html = readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "tasks.html"), "utf8")
+  assert.ok(!/不会替你点赞/.test(html), "the notice must not deny the auto-like feature the plugin ships")
+  assert.match(html, /auto_likes/)
+  assert.match(html, /typeof parsed==='object'/, "a stored null/array must not crash the page")
 })
 
 test("cleanup temp state dir", () => {

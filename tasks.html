@@ -12,7 +12,7 @@ main{max-width:1100px;margin:0 auto;padding:36px 22px 70px}.top{display:flex;jus
 </style></head>
 <body><main>
 <div class="top"><div><div class="eyebrow">MODELSCOPE · MAGICUBE</div><h1 class="title">魔粒任务清单</h1><p class="sub">把官方公开的奖励条件整理成可跟踪清单。只记录你自己完成的真实活动；打勾数据保存在本机浏览器，不会上报。</p></div><div class="total">已完成 <b id="count">0 / 0</b><div class="progress"><i id="progress"></i></div></div></div>
-<div class="notice"><strong>说明：</strong>日常登录奖励是网页账号本人登录后发放。本插件不会自动模拟网页登录，也不会替你点赞、收藏、邀请或生成虚假社区互动。任务是否获奖，以官网活动页和发放记录为准；规则可能调整。</div>
+<div class="notice"><strong>说明：</strong>日常登录奖励由账号本人登录后发放；本插件用你填写的 <code>ms-</code> 令牌触发同一次登录，并按 <code>auto_likes</code>（默认 5，0 = 关闭）对真实公开模型执行「喜欢/收藏」，与你在网页上手动点收藏完全等价，次数受站点当日上限约束。插件不邀请新用户、不发布内容、不制造任何虚假互动。任务是否获奖，以官网活动页和发放记录为准；规则可能调整。</div>
 <div class="bar"><input id="search" placeholder="筛选任务名称或条件…" aria-label="筛选任务"><button class="filter active" data-filter="all">全部</button><button class="filter" data-filter="daily">每日</button><button class="filter" data-filter="once">一次性/长期</button><button class="filter" data-filter="create">创作/影响力</button><div class="actions"><button id="reset">清空本机勾选</button><a href="https://www.model&#115;cope.cn/magicube/usage?tab=earn" target="_blank" rel="noopener">打开魔粒页 ↗</a></div></div>
 <div class="sections" id="sections">
 <section class="section" data-category="daily"><h2>🌤 每日活跃</h2>
@@ -40,7 +40,7 @@ main{max-width:1100px;margin:0 auto;padding:36px 22px 70px}.top{display:flex;jus
 <p class="footer">清单整理自 ModelScope《魔粒体系说明》。勾选项仅表示个人记录，不代表平台确认获奖。隐私：状态保存于此浏览器 localStorage；清除浏览器站点数据可移除。</p>
 </main>
 <script>
-const STORE='msmoli-plus-tasks-v1';let state={};try{state=JSON.parse(localStorage.getItem(STORE)||'{}')}catch{state={}}
+const STORE='msmoli-plus-tasks-v1';let state={};try{const parsed=JSON.parse(localStorage.getItem(STORE)||'{}');if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))state=parsed}catch{state={}}
 const cards=[...document.querySelectorAll('.card[data-key]')];for(const card of cards){const box=card.querySelector('input');box.checked=state[card.dataset.key]===true;card.classList.toggle('done',box.checked);box.addEventListener('change',()=>{state[card.dataset.key]=box.checked;card.classList.toggle('done',box.checked);save()})}
 function save(){try{localStorage.setItem(STORE,JSON.stringify(state))}catch{}update()}
 function update(){const n=cards.filter(c=>c.querySelector('input').checked).length;document.querySelector('#count').textContent=`${n} / ${cards.length}`;document.querySelector('#progress').style.width=`${cards.length?Math.round(n/cards.length*100):0}%`}

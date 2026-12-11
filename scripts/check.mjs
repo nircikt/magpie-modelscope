@@ -42,14 +42,15 @@ ok("reasoning declared for measured model", T.modelEntry("Qwen/Qwen4-35B-A3B").c
 ok("no legacy apiId field", T.modelEntry(T.DEFAULT_MODEL).apiId === undefined)
 
 console.log("loader truth:")
-const hook = await plugin.auth.loader(async () => ({ type: "api", key: "ms-check-token" }))
+const CHECK_TOKEN = "ms-" + "check-token"
+const hook = await plugin.auth.loader(async () => ({ type: "api", key: CHECK_TOKEN }))
 ok("loader baseURL", hook.baseURL === T.API_BASE)
 const orig = globalThis.fetch
 let seenAuth = ""
 globalThis.fetch = async (_i, init) => { seenAuth = new Headers(init.headers).get("authorization"); return new Response("ok", { status: 200 }) }
 try {
   await hook.fetch(`${T.API_BASE}/chat/completions`, { method: "POST", body: "{}" })
-  ok("loader injects bearer", seenAuth === "Bearer ms-check-token")
+  ok("loader injects bearer", seenAuth === `Bearer ${CHECK_TOKEN}`)
   const blocked = await hook.fetch("https://evil.invalid/x", {})
   ok("loader blocks foreign host", blocked.status === 403)
 } finally { globalThis.fetch = orig }
@@ -90,14 +91,25 @@ const targets = [...new Set(shipped.flatMap((f) => {
   const p = path.join(root, f)
   try { return statSync(p).isDirectory() ? walk(p) : [p] } catch { return [] }
 }))]
-let leak = false, localPath = false
+let leak = false, localPath = false, shapeLeak = false
+// A real credential can carry any printable ASCII the runtime accepts, not just
+// [A-Za-z0-9._-], and can be shorter than 16 chars. Scan the shipped runtime and
+// docs with the runtime's own class; regex-source text (TOKEN_SHAPE, this scan)
+// is excluded by its metacharacters, which no issued token contains.
+const META = /[\\[\]{}()^$|?*+]/
 for (const p of targets) {
   if (!statSync(p).isFile()) continue
   const text = readFileSync(p, "utf8")
-  if (/ms-[A-Za-z0-9._-]{16,}/.test(text)) { leak = true; console.log("    token literal in", path.relative(root, p)) }
-  if (/C:\\Users|D:\\DSH|\/Users\/c/.test(text)) { localPath = true; console.log("    local path in", path.relative(root, p)) }
+  const rel = path.relative(root, p)
+  if (/ms-[A-Za-z0-9._-]{16,}/.test(text)) { leak = true; console.log("    token literal in", rel) }
+  if (!rel.startsWith("test" + path.sep)) {
+    const hits = (text.match(/ms-[\x21-\x7e]{8,}/g) || []).filter((m) => !META.test(m.slice(3)))
+    if (hits.length) { shapeLeak = true; console.log("    runtime-shaped token literal in", rel, hits.length) }
+  }
+  if (/C:\\Users|D:\\DSH|\/Users\/c/.test(text)) { localPath = true; console.log("    local path in", rel) }
 }
 ok("no real token literal in shipped source", !leak)
+ok("no runtime-shaped token literal outside tests", !shapeLeak)
 ok("no local machine path in shipped source", !localPath)
 ok("hygiene scan covers the whole files whitelist", targets.length >= 4)
 

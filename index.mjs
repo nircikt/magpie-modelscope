@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.14
+// ModelScope Magicube companion for magpie — v0.3.15
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.14 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.15 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -1406,7 +1406,9 @@ async function MsmoliPlusPlugin(input = {}) {
       },
       async checkin(getAuth) {
         let token = ""
-        try { token = tokenOf(await getAuth()) } catch (error) { return { outcome: "ineligible", message: safeError(error) } }
+        // A broken credential store is a failure to act, not an ineligible
+        // account: "ineligible" would tell the host to stop offering sign-in.
+        try { token = tokenOf(await getAuth()) } catch (error) { return { outcome: "failed", message: safeError(error) } }
         if (!token) return { outcome: "ineligible", message: "请先配置 ModelScope ms- 访问令牌" }
         try {
           return await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh))
@@ -1416,13 +1418,15 @@ async function MsmoliPlusPlugin(input = {}) {
           return { outcome: "failed", message: safeError(error, token) }
         }
       },
-      async action(getAuth, _provider, { id } = {}) {
+      async action(getAuth, _provider, { id, signal } = {}) {
         if (id !== "checkin") return { message: "未知操作" }
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { message: safeError(error) } }
         if (!token) return { message: "请先配置 ModelScope ms- 访问令牌" }
         try {
-          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh))
+          // The host's abort must reach the task run, or a dismissed card keeps
+          // liking models in the background.
+          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, fetch, signal ?? null))
           return { message: result.message || result.outcome }
         } catch (error) {
           return { message: safeError(error, token) }
