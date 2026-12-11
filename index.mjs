@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.12
+// ModelScope Magicube companion for magpie — v0.3.13
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.12 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.13 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -116,7 +116,14 @@ const DEFAULT_LIKE_MODELS = [
 ]
 
 const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x)
-const numeric = (x) => (typeof x === "number" || (typeof x === "string" && x.trim() !== "")) && Number.isFinite(Number(x))
+// Only finite numbers and DECIMAL strings. Number("0x10")===16 would let a hex
+// balance masquerade as 16 魔粒; restrict the string form to decimal/scientific.
+const numeric = (x) => {
+  if (typeof x === "number") return Number.isFinite(x)
+  if (typeof x !== "string") return false
+  const s = x.trim()
+  return /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(s) && Number.isFinite(Number(s))
+}
 const money = (x) => Number(Number(x).toFixed(2))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // Pacing must be interruptible: a cancelled tool call cannot sit inside the
@@ -155,9 +162,11 @@ function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
   let timer = null
   let ctrl = null
   let dead = false
-  // Keep a short tail so an event marker split across two chunks ("da" | "ta:")
-  // still counts as progress instead of looking like a dead stream.
-  let tail = ""
+  // Carry only the CURRENT incomplete line (text after the last newline), capped
+  // to the 5-char "data:" marker prefix. A fixed 8-char tail could slice a leading
+  // char off "xdata:" and manufacture a fake line-start marker, or reuse a stale
+  // one, keeping a dead stream alive. Carry never holds a complete old line.
+  let carry = ""
   const fire = () => {
     if (dead) return
     dead = true
@@ -174,9 +183,11 @@ function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
         const { done, value } = await reader.read()
         if (dead) return
         if (done) { clearTimeout(timer); controller.close(); return }
-        const text = tail + dec.decode(value, { stream: true })
-        tail = text.slice(-8)
-        if (countsProgress(text)) arm()
+        const combined = carry + dec.decode(value, { stream: true })
+        const lastNl = Math.max(combined.lastIndexOf("\n"), combined.lastIndexOf("\r"))
+        carry = (lastNl >= 0 ? combined.slice(lastNl + 1) : combined).slice(0, 5)
+        // A zero-byte chunk is not progress; only real bytes can reset the timer.
+        if (value.byteLength && countsProgress(combined)) arm()
         controller.enqueue(value)
       } catch (error) {
         clearTimeout(timer)
@@ -194,7 +205,7 @@ function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
 function idleWatchSSE(body, idleMs, onIdle) {
   // Only a line that actually starts with `data:` is a real event. A comment
   // frame (`: ...`) must not keep a dead stream alive — even when its payload
-  // happens to contain the text `data:`. The 8-char tail in idleWatchBody also
+  // happens to contain the text `data:`. idleWatchBody's line-start carry also
   // makes a marker split across two chunks count correctly.
   return idleWatchBody(body, idleMs, onIdle, (text) => /(^|[\r\n])data:/.test(text))
 }
@@ -374,6 +385,9 @@ function cookieJarFrom(token) {
       if (!parsed || parsed.deleted) continue
       if (parsed.name === "m_session_id") {
         if (!allowSession) continue
+        // Defense in depth: a non-ms- value must never poison the jar (the
+        // writeback gate also rejects it, but keep the run itself clean).
+        if (!/^ms-/.test(parsed.value)) continue
         if (jar.get("m_session_id") !== parsed.value) rotated = true
         jar.set("m_session_id", parsed.value)
       } else if (setCookieNames.has(parsed.name) && ok) {
@@ -419,12 +433,32 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
   })
   const length = Number(response.headers?.get?.("content-length") ?? NaN)
   if (Number.isFinite(length) && length > MAX_BODY) throw new Error("响应过大")
-  const text = await response.text()
-  if (new TextEncoder().encode(text).byteLength > MAX_BODY) throw new Error("响应过大")
+  // Cap on the WIRE, not after buffering: a chunked body with no Content-Length
+  // must be cancelled the moment it exceeds MAX_BODY, not fully read into heap.
+  let text
+  if (typeof response.body?.getReader === "function") {
+    const reader = response.body.getReader()
+    const dec = new TextDecoder()
+    let bytes = 0
+    text = ""
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      bytes += value?.byteLength ?? 0
+      if (bytes > MAX_BODY) { await reader.cancel().catch(() => {}); throw new Error("响应过大") }
+      text += dec.decode(value, { stream: true })
+    }
+    text += dec.decode()
+  } else {
+    text = await response.text()
+    if (new TextEncoder().encode(text).byteLength > MAX_BODY) throw new Error("响应过大")
+  }
   let parsed = null
   try { parsed = text ? JSON.parse(text) : {} } catch { throw new Error("ModelScope 返回了非 JSON 响应") }
   const signedIn = response.ok && okEnvelope(parsed)
-  const rotated = jar.set(response.headers, { allowSession: allowSession && signedIn, ok: response.ok })
+  // Session and CSRF use the SAME gate: a 200 failed envelope must advance
+  // neither, or the jar mixes an old session with a new-generation CSRF.
+  const rotated = jar.set(response.headers, { allowSession: allowSession && signedIn, ok: signedIn })
   return { response, body: parsed, rotated }
 }
 
@@ -610,7 +644,7 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
   earned = money(Math.max(0, earned))
   spent = money(Math.max(0, spent))
   const denominator = earned > 0 && (spent <= earned || available === 0) ? earned : spent + available
-  const used = denominator > 0 ? Math.round((spent / denominator) * 10_000) / 100 : (available === 0 ? 100 : 0)
+  const used = Math.min(100, denominator > 0 ? Math.round((spent / denominator) * 10_000) / 100 : (available === 0 ? 100 : 0))
   const rateData = rateBody?.Data ?? rateBody?.data ?? {}
   const calls = numeric(rateData?.currentUsagePerDay) ? Number(rateData.currentUsagePerDay) : null
   const rules = ruleMapOf(rulesBody)
@@ -677,17 +711,22 @@ async function readLedger(site, jar, first, fetchImpl) {
   const pageSize = Math.max(1, Math.min(PAGE_SIZE, advertisedPageSize))
   let page = 1
   let partial = false
-  while (records.length < (total ?? Infinity) && records.length >= pageSize) {
+  // Continue while the last page was FULL by RAW row count — not the deduped
+  // count, or an internal duplicate on page 1 would stop pagination early.
+  let lastRaw = firstData.records.length
+  while (lastRaw >= pageSize && (total === null || records.length < total)) {
     if (page >= MAX_PAGES) { partial = true; break }
     page++
     const next = await requestJson(site, jar, `${LEDGER_PATH}?page=${page}&page_size=${pageSize}`, { fetchImpl })
     const nextData = pageData(next)
-    if (nextData.records.length === 0) break
+    lastRaw = nextData.records.length
+    if (lastRaw === 0) break
     take(nextData.records)
-    if (nextData.records.length < pageSize) break
+    if (lastRaw < pageSize) break
   }
+  // Only a known total short of the rows read, or the page cap, means partial.
+  // An empty/short last page proves completion even at the cap boundary.
   if (total !== null && records.length < total) partial = true
-  if (total === null && records.length >= pageSize && page >= MAX_PAGES) partial = true
   return { body: { ...first.body, data: { ...firstData, records } }, partial }
 }
 
@@ -727,7 +766,10 @@ const earnedOf = (rule) => {
 
 async function readRules(site, jar, fetchImpl) {
   const result = await requestJson(site, jar, RULES_PATH, { fetchImpl, allowSession: true })
-  if (!result.response.ok) return null
+  // A 200 carrying a failed envelope (or a non-array data) is NOT a valid empty
+  // baseline: returning an empty Map here would make runTasks report the whole
+  // historical grant as this run's gain. Treat it as a failed read (null).
+  if (!result.response.ok || !okEnvelope(result.body) || !Array.isArray(result.body?.data)) return null
   return ruleMapOf(result.body)
 }
 
@@ -745,15 +787,41 @@ const LIKE_POOL_TTL = 10 * 60 * 1000
 const LIKE_POOL_MAX = 400
 let likePoolCache = { at: 0, ids: null }
 async function likePoolIds(fetchImpl = fetch) {
-  if (likePoolCache.ids && Date.now() - likePoolCache.at < LIKE_POOL_TTL) return likePoolCache.ids
-  const { response, body } = await requestJson(API_BASE, cookieJarFrom(""), "/models", { fetchImpl })
-  if (!response.ok || !Array.isArray(body?.data)) throw new Error("ModelScope 模型目录不可用")
+  if (likePoolCache.ids && likePoolCache.ids.length && Date.now() - likePoolCache.at < LIKE_POOL_TTL) return likePoolCache.ids
   const ids = []
-  for (const row of body.data) {
-    const id = typeof row?.id === "string" ? row.id.trim() : ""
-    if (validModelId(id)) ids.push(id)
-    if (ids.length >= LIKE_POOL_MAX) break
+  const push = (id) => { if (validModelId(id) && !ids.includes(id)) ids.push(id) }
+  // The FULL public site catalog (Dolphin search, no login needed). The inference
+  // /v1/models list is only the chat-capable subset (~42 ids) and exhausts in
+  // ~4 days at 10 likes/day; the site accepts a star on any published model.
+  try {
+    for (let page = 1; page <= 4 && ids.length < LIKE_POOL_MAX; page++) {
+      const { response, body } = await requestJson(SITES[0], cookieJarFrom(""), "/api/v1/dolphin/models", {
+        method: "PUT",
+        body: { Criterion: [], Name: "", PageSize: 100, PageNumber: page, SortBy: "GmtModified", Target: "", SingleCriterion: [] },
+        fetchImpl,
+      })
+      const rows = body?.Data?.Model?.Models ?? body?.Data?.Models ?? []
+      if (!response.ok || !okEnvelope(body) || !Array.isArray(rows) || !rows.length) break
+      for (const row of rows) {
+        const p = typeof row?.Path === "string" ? row.Path.trim() : ""
+        const n = typeof row?.Name === "string" ? row.Name.trim() : ""
+        if (p && n) push(`${p}/${n}`)
+        if (ids.length >= LIKE_POOL_MAX) break
+      }
+      if (rows.length < 100) break
+    }
+  } catch { /* fall back to the inference list below */ }
+  if (!ids.length) {
+    // Fallback: the inference catalog (OpenAI-shaped, no success envelope).
+    const { response, body } = await requestJson(API_BASE, cookieJarFrom(""), "/models", { fetchImpl })
+    if (!response.ok || !Array.isArray(body?.data)) throw new Error("ModelScope 模型目录不可用")
+    for (const row of body.data) {
+      push(typeof row?.id === "string" ? row.id.trim() : "")
+      if (ids.length >= LIKE_POOL_MAX) break
+    }
   }
+  // Never cache an empty pool as a success: a recovered upstream must be re-read.
+  if (!ids.length) throw new Error("ModelScope 喜欢目标目录为空")
   likePoolCache = { at: Date.now(), ids }
   return ids
 }
@@ -805,6 +873,10 @@ async function runTasks(site, jar, opts, fetchImpl) {
   let attempts = 0
   let skipped = 0
   let already = 0
+  let done = 0
+  let siteErrors = 0
+  let consecutiveFail = 0
+  let breakerTripped = false
   let cancelled = false
   if (want > 0) {
     const likeRule = before.get("interaction_like")
@@ -816,7 +888,6 @@ async function runTasks(site, jar, opts, fetchImpl) {
       const starred = readStarred(startToken)
       const candidates = await likeCandidates(opts, starred, fetchImpl)
       const limit = Math.min(MAX_LIKE_ATTEMPTS, budget + 8)
-      let done = 0
       let csrfRetried = false
       for (const model of candidates) {
         if (done >= budget || attempts >= limit) break
@@ -834,7 +905,9 @@ async function runTasks(site, jar, opts, fetchImpl) {
           // cookie via login/info once and retry this same target a single time.
           if (res.response.status === 403 && !csrfRetried) {
             csrfRetried = true
+            if (opts.signal?.aborted) { cancelled = true; break }
             await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true }).catch(() => null)
+            if (opts.signal?.aborted) { cancelled = true; break }
             res = await requestJson(site, jar, STARS_PATH.replace("{model}", modelPath(model)), {
               method: "PUT", body: {}, fetchImpl, allowSession: true,
             })
@@ -843,18 +916,24 @@ async function runTasks(site, jar, opts, fetchImpl) {
             parts.push("喜欢接口返回未登录，已停止")
             break
           }
-          if (res.response.ok && okEnvelope(res.body)) { done++; newly.push(model) }
-          else if (duplicateOf(res.body)) { already++; newly.push(model) }
-          else skipped++
+          if (res.response.ok && okEnvelope(res.body)) { done++; newly.push(model); consecutiveFail = 0 }
+          else if (duplicateOf(res.body)) { already++; newly.push(model); consecutiveFail = 0 }
+          else if (res.response.status >= 500) { siteErrors++; consecutiveFail++ }
+          else { skipped++; consecutiveFail++ }
         } catch {
-          skipped++
+          // Transport failure: the SITE is unreachable, the model is fine.
+          siteErrors++; consecutiveFail++
         }
+        // Three consecutive failures mean an outage, not unusable models:
+        // stop instead of hammering a broken site for the full attempt budget.
+        if (consecutiveFail >= 3) { breakerTripped = true; break }
       }
       if (!candidates.length) parts.push("可用喜欢目标已用完（可在选项里补充 like_models）")
     }
   }
 
-  const after = (await readRules(site, jar, fetchImpl).catch(() => null)) || null
+  // A cancelled run must not fire one more site read just for reporting.
+  const after = opts.signal?.aborted ? null : ((await readRules(site, jar, fetchImpl).catch(() => null)) || null)
   // ③ Report only what the site's counters show, against the pre-login baseline.
   const dailyKeys = ["daily_active", "aliyun_bindlogin"]
   const dailyBefore = baseline ? dailyKeys.reduce((sum, key) => sum + (earnedOf(baseline.get(key)) ?? 0), 0) : null
@@ -874,14 +953,27 @@ async function runTasks(site, jar, opts, fetchImpl) {
   } else {
     parts.push("登录已触达，奖励以官网发放记录为准")
   }
-  if (likeGain !== null) {
-    if (likeGain > 0) parts.push(`自动喜欢入账 ${likeGain} 次（约 ${money(likeGain * (Number(likeAfter?.amount) || 2))} 魔粒）`)
-    else if (already > 0) parts.push(`自动喜欢 ${already} 个目标已收藏过，已跳过并记住`)
-    else if (attempts > 0) parts.push(`自动喜欢 ${attempts} 次未增加入账`)
-    else parts.push("今日喜欢次数已用完")
+  // Like reporting only applies when likes were requested: with auto_likes=0
+  // a zero counter diff must not claim "今日喜欢次数已用完".
+  if (want > 0) {
+    if (likeGain !== null) {
+      // Estimate ONLY from the site's own amount; a missing/zero/negative value
+      // must not fall back to a hard-coded guess.
+      const amt = numeric(likeAfter?.amount) ? Number(likeAfter.amount) : null
+      if (likeGain > 0) parts.push(`自动喜欢入账 ${likeGain} 次${amt !== null && amt > 0 ? `（约 ${money(likeGain * amt)} 魔粒）` : ""}`)
+      else if (already > 0) parts.push(`自动喜欢 ${already} 个目标已收藏过，已跳过并记住`)
+      else if (attempts > 0) parts.push(`自动喜欢 ${attempts} 次未增加入账`)
+      else parts.push("今日喜欢次数已用完")
+    } else if (done > 0 || already > 0) {
+      // Counters unreadable (rules outage): report the honest local count
+      // instead of staying silent about likes that did succeed.
+      parts.push(`自动喜欢成功 ${done + already} 个（入账以官网发放记录为准）`)
+    }
+    if (breakerTripped) parts.push("站点暂时不可用，已停止喜欢")
+    else if (siteErrors > 0) parts.push(`站点错误 ${siteErrors} 次`)
+    if (skipped > 0) parts.push(`跳过 ${skipped} 个不可用模型`)
+    if (cancelled) parts.push("喜欢任务已被取消")
   }
-  if (skipped > 0) parts.push(`跳过 ${skipped} 个不可用模型`)
-  if (cancelled) parts.push("喜欢任务已被取消")
 
   // Persist the dedupe memory under BOTH the starting token and the final
   // (possibly rotated) token: the host keeps whichever token survives, and the
@@ -999,34 +1091,35 @@ async function MsmoliPlusPlugin(input = {}) {
       // rotate the session again, so follow the jar to its final value instead of
       // writing back a token the site already replaced.
       let candidate = token
-      let validated = false
-      let rejected = false
+      let rejectedAll = false
       for (let hop = 0; hop < 3; hop++) {
         const jar = cookieJarFrom(candidate)
-        validated = false
-        rejected = false
         let ok = false
+        let definitive = 0
         for (const site of SITES) {
           try {
             const { response, body } = await requestJson(site, jar, BALANCE_PATH, { fetchImpl: fetch, allowSession: true })
             if (response.ok && okEnvelope(body) && isRecord(body.data) && numeric(body.data.available_balance)) { ok = true; break }
             // A definitive answer that is neither OK nor transient rejects the
             // token; 5xx/429/408 and transport failures are inconclusive.
-            if (!(response.status >= 500 || response.status === 429 || response.status === 408)) rejected = true
+            if (!(response.status >= 500 || response.status === 429 || response.status === 408)) definitive++
           } catch {
             // Transport failure: inconclusive. The Set-Cookie that produced this
             // candidate came from a signed-in response, so it stays the best
             // evidence of the live session.
           }
         }
-        if (!ok) break
-        validated = true
-        if (jar.token && jar.token !== candidate) { candidate = jar.token; continue }
+        if (ok) {
+          if (jar.token && jar.token !== candidate) { candidate = jar.token; continue }
+          break
+        }
+        // Mirror readSiteData: a token is dead only when EVERY site definitively
+        // refuses it. A foreign site's routine 401 (.cn for a .ai account) plus a
+        // transient blip on the issuing site must NOT discard a live rotation.
+        rejectedAll = definitive === SITES.length
         break
       }
-      // Write back when validated, or when every attempt was inconclusive. A
-      // definitive rejection must not displace a token that may still work.
-      if (!validated && rejected) return false
+      if (rejectedAll) return false
       const auth = await getAuth()
       if (!auth || auth.type !== "api" || auth.key === candidate) return false
       await client.auth.set({ ...auth, key: candidate })
@@ -1325,6 +1418,7 @@ export const __test = {
   tokenOf, okEnvelope, duplicateOf, catalogFrom, todayCN, datePart, parseBeijingTime,
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
+  numeric, readRules, readLedger, requestJson,
   readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId, modelPath, likePoolIds,
   idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,

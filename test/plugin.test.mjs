@@ -1179,7 +1179,7 @@ test("cancellation during like pacing spends no extra call and is not a skipped 
   const ctrl = new AbortController()
   let puts = 0
   globalThis.fetch = async (url, init = {}) => {
-    if (init.method === "PUT") { puts++; return r8json({ success: true }) }
+    if (init.method === "PUT" && url.includes("/stars")) { puts++; return r8json({ success: true }) }
     if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 5, today_used: 0, amount: 2 }] })
     return r8json({ success: true })
   }
@@ -1353,6 +1353,305 @@ test("validation must reject the final token even if an earlier hop succeeded", 
     await plugin.auth.usage(async () => ({ type: "api", key: stored }))
     assert.equal(stored, A, "a refused final hop must not be saved")
   } finally { globalThis.fetch = orig }
+})
+
+// ── Round 9 regressions: rules baseline, pool source, like honesty, ledger
+//    pagination, numeric strictness, SSE watchdog, rotation cross-site ──────
+const R9_TOKEN = "ms-" + "round-nine-fixture"
+const r9enc = (s) => new TextEncoder().encode(s)
+
+test("a 200 failed rules envelope is not an empty baseline (no phantom login gain)", async () => {
+  const orig = globalThis.fetch
+  let rulesCalls = 0
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) {
+      rulesCalls++
+      if (rulesCalls <= 2) return r8json({ success: false, data: null })
+      return r8json({ success: true, data: [{ rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 }, { rule_key: "interaction_like", today_remain: 0, today_used: 10, amount: 2 }] })
+    }
+    return r8json({ success: true })
+  }
+  try {
+    const r = await T8.runTasks(SITE, T8.cookieJarFrom(R9_TOKEN), { input: { magpie: { option: () => 0 } } }, globalThis.fetch)
+    assert.equal(r.outcome, "claimed")
+    assert.ok(!/到账 200/.test(r.message), `phantom gain: ${r.message}`)
+    assert.ok(/官网发放记录/.test(r.message), r.message)
+  } finally { globalThis.fetch = orig }
+})
+
+test("like pool pages the full Dolphin site catalog, not just the inference subset", async () => {
+  const orig = globalThis.fetch
+  let dolphinCalls = 0, inferCalls = 0
+  globalThis.fetch = async (url, init = {}) => {
+    if (url.includes("/dolphin/models")) {
+      dolphinCalls++
+      const page = Number(JSON.parse(init.body).PageNumber)
+      const rows = page <= 2
+        ? Array.from({ length: 100 }, (_, i) => ({ Path: `org${i}${page === 2 ? "b" : ""}`, Name: `model${i}` }))
+        : []
+      return r8json({ Success: true, Data: { Model: { Models: rows } } })
+    }
+    if (url.includes("api-inference")) { inferCalls++; return r8json({ data: [{ id: "infer/only" }] }) }
+    return r8json({ success: true })
+  }
+  try {
+    T8.resetCatalogCache()
+    const ids = await T8.likePoolIds(globalThis.fetch)
+    assert.ok(ids.length >= 200, `pool ${ids.length} must span multiple Dolphin pages`)
+    assert.ok(ids.includes("org0/model0") && ids.includes("org0b/model0"))
+    assert.equal(inferCalls, 0, "a healthy Dolphin catalog must not fall back to inference")
+    assert.ok(dolphinCalls >= 2)
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("an empty or failed catalog is never cached as a successful like pool", async () => {
+  const orig = globalThis.fetch
+  T8.resetCatalogCache()
+  globalThis.fetch = async () => r8json({ success: true, data: [] })
+  try {
+    await assert.rejects(() => T8.likePoolIds(globalThis.fetch), /目录/)
+    let calls = 0
+    globalThis.fetch = async () => { calls++; return r8json({ data: [{ id: "recover/model" }] }) }
+    const ids = await T8.likePoolIds(globalThis.fetch)
+    assert.ok(ids.includes("recover/model"), "a recovered upstream must be re-read")
+    assert.ok(calls >= 1)
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("auto_likes=0 does not claim today's likes are exhausted", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 }, { rule_key: "interaction_like", today_remain: 0, today_used: 10, amount: 2 }] })
+    return r8json({ success: true })
+  }
+  try {
+    const r = await T8.runTasks(SITE, T8.cookieJarFrom(R9_TOKEN), { input: { magpie: { option: () => 0 } } }, globalThis.fetch)
+    assert.ok(!/喜欢次数已用完/.test(r.message), r.message)
+    assert.ok(!/自动喜欢/.test(r.message), r.message)
+  } finally { globalThis.fetch = orig }
+})
+
+test("like gain estimate uses the site amount, never a hard-coded fallback", async () => {
+  const orig = globalThis.fetch
+  let rulesCalls = 0
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) {
+      rulesCalls++
+      const used = rulesCalls >= 3 ? 2 : 0
+      return r8json({ success: true, data: [{ rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 }, { rule_key: "interaction_like", today_remain: 3, today_used: used }] })
+    }
+    if (url.includes("/stars")) return r8json({ Code: 200, Success: true })
+    if (url.includes("/dolphin/models")) return r8json({ Success: true, Data: { Model: { Models: [{ Path: "p", Name: "m" }] } } })
+    return r8json({ success: true })
+  }
+  try {
+    T8.resetCatalogCache()
+    const r = await T8.runTasks(SITE, T8.cookieJarFrom(R9_TOKEN), { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 2 : null) } } }, globalThis.fetch)
+    assert.match(r.message, /自动喜欢入账 2 次/)
+    assert.ok(!/约/.test(r.message), `must not fabricate an estimate: ${r.message}`)
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("unreadable counters still report completed likes honestly", async () => {
+  const orig = globalThis.fetch
+  let rulesCalls = 0
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) {
+      rulesCalls++
+      if (rulesCalls === 1) return r8json({ success: true, data: [{ rule_key: "daily_active", today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 200 }, { rule_key: "interaction_like", today_remain: 5, today_used: 0, amount: 2 }] })
+      return r8json({ success: false, data: null })
+    }
+    if (url.includes("/stars")) return r8json({ Code: 200, Success: true })
+    if (url.includes("/dolphin/models")) return r8json({ Success: true, Data: { Model: { Models: [{ Path: "p", Name: "m" }] } } })
+    return r8json({ success: true })
+  }
+  try {
+    T8.resetCatalogCache()
+    const r = await T8.runTasks(SITE, T8.cookieJarFrom(R9_TOKEN), { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 2 : null) } } }, globalThis.fetch)
+    assert.match(r.message, /自动喜欢成功 2 个/)
+    assert.match(r.message, /官网发放记录/)
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("used% is clamped to 100 even when spend exceeds the earned denominator", () => {
+  const day = `${r8day()} 10:00:00`
+  const balance = { success: true, data: { available_balance: 0 } }
+  const ledger = { success: true, data: { records: [
+    { id: 1, type: "EARN", total_amount: 10, gmt_created: day },
+    { id: 2, type: "SPEND_CONFIRM", total_amount: 110, gmt_created: day },
+  ], total: 2, page_size: 50 } }
+  const s = T8.summarize(balance, ledger, {}, { success: true, data: [] })
+  assert.equal(s.windows[0].used, 100)
+  assert.equal(s.windows[0].amount, 110)
+  assert.equal(s.windows[0].limit, 10)
+})
+
+test("three consecutive site errors stop likes instead of hammering and misattributing", async () => {
+  const orig = globalThis.fetch
+  let puts = 0
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 }, { rule_key: "interaction_like", today_remain: 10, today_used: 0, amount: 2 }] })
+    if (url.includes("/stars")) { puts++; return r8json({ Message: "internal" }, 500) }
+    if (url.includes("/dolphin/models")) return r8json({ Success: true, Data: { Model: { Models: Array.from({ length: 30 }, (_, i) => ({ Path: `o${i}`, Name: `m${i}` })) } } })
+    return r8json({ success: true })
+  }
+  try {
+    T8.resetCatalogCache()
+    const r = await T8.runTasks(SITE, T8.cookieJarFrom(R9_TOKEN), { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 10 : null) } } }, globalThis.fetch)
+    assert.ok(puts <= 3, `breaker must stop after 3 consecutive failures, got ${puts}`)
+    assert.match(r.message, /站点暂时不可用，已停止喜欢/)
+    assert.ok(!/不可用模型/.test(r.message), r.message)
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("cancellation during a 403 csrf refresh fires no retry PUT", async () => {
+  const orig = globalThis.fetch
+  const ctrl = new AbortController()
+  let puts = 0, logins = 0
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 5, today_used: 0, amount: 2 }, { rule_key: "daily_active", today_used: 1, today_remain: 0, today_earned_amount: 200, amount: 200 }] })
+    if (url.includes("/stars")) { puts++; return r8json({ Code: 403, Message: "csrf invalid" }, 403) }
+    if (url.includes("/login/info")) { logins++; if (logins >= 2) ctrl.abort(); return r8json({ success: true }, 200, { "Set-Cookie": "csrf_token=x; Path=/" }) }
+    if (url.includes("/dolphin/models")) return r8json({ Success: true, Data: { Model: { Models: [{ Path: "p", Name: "m" }] } } })
+    return r8json({ success: true })
+  }
+  try {
+    T8.resetCatalogCache()
+    const r = await T8.runTasks(SITE, T8.cookieJarFrom(R9_TOKEN), { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 3 : null) } }, signal: ctrl.signal }, globalThis.fetch)
+    assert.equal(puts, 1, "the retry PUT must not fire after cancellation")
+    assert.match(r.message, /已被取消/)
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("ledger pagination continues past an internally-duplicated first page", async () => {
+  const mk = (id) => ({ id, type: "EARN", total_amount: 1, gmt_created: `${r8day()} 10:00:00` })
+  const page1 = [...Array.from({ length: 48 }, (_, i) => mk(i + 1)), mk(1), mk(2)]
+  const page2 = Array.from({ length: 50 }, (_, i) => mk(49 + i))
+  const page3 = Array.from({ length: 22 }, (_, i) => mk(99 + i))
+  let calls = 0
+  const fetchImpl = async (url) => {
+    calls++
+    const records = url.includes("page=2") ? page2 : url.includes("page=3") ? page3 : page1
+    return r8json({ success: true, data: { records, total: 120, page_size: 50 } })
+  }
+  const jar = T8.cookieJarFrom(R9_TOKEN)
+  const first = await T8.requestJson(SITE, jar, "/openapi/v1/magicubes/transactions?page=1&page_size=50", { fetchImpl })
+  const led = await T8.readLedger(SITE, jar, first, fetchImpl)
+  assert.equal(led.body.data.records.length, 120)
+  assert.equal(led.partial, false)
+  assert.ok(calls >= 3, "must page beyond the duplicated first page")
+})
+
+test("an empty last page at the cap boundary is complete, not partial", async () => {
+  const mk = (id) => ({ id, type: "EARN", total_amount: 1, gmt_created: `${r8day()} 10:00:00` })
+  const fetchImpl = async (url) => {
+    const page = Number((/page=(\d+)/.exec(url) || [])[1] || 1)
+    const records = page <= 7 ? Array.from({ length: 50 }, (_, i) => mk((page - 1) * 50 + i + 1)) : []
+    return r8json({ success: true, data: { records, total: null, page_size: 50 } })
+  }
+  const jar = T8.cookieJarFrom(R9_TOKEN)
+  const first = await T8.requestJson(SITE, jar, "/openapi/v1/magicubes/transactions?page=1&page_size=50", { fetchImpl })
+  const led = await T8.readLedger(SITE, jar, first, fetchImpl)
+  assert.equal(led.partial, false)
+  assert.equal(led.body.data.records.length, 350)
+})
+
+test("hitting the page cap with a full last page is reported partial", async () => {
+  const mk = (id) => ({ id, type: "EARN", total_amount: 1, gmt_created: `${r8day()} 10:00:00` })
+  const fetchImpl = async (url) => {
+    const page = Number((/page=(\d+)/.exec(url) || [])[1] || 1)
+    return r8json({ success: true, data: { records: Array.from({ length: 50 }, (_, i) => mk((page - 1) * 50 + i + 1)), total: null, page_size: 50 } })
+  }
+  const jar = T8.cookieJarFrom(R9_TOKEN)
+  const first = await T8.requestJson(SITE, jar, "/openapi/v1/magicubes/transactions?page=1&page_size=50", { fetchImpl })
+  const led = await T8.readLedger(SITE, jar, first, fetchImpl)
+  assert.equal(led.partial, true)
+  assert.equal(led.body.data.records.length, 400)
+})
+
+test("numeric rejects hex/octal/binary strings masquerading as amounts", () => {
+  assert.equal(T8.numeric("0x10"), false)
+  assert.equal(T8.numeric("0b101"), false)
+  assert.equal(T8.numeric("0o17"), false)
+  assert.equal(T8.numeric("12.5"), true)
+  assert.equal(T8.numeric("1e3"), true)
+  assert.equal(T8.numeric(16), true)
+  assert.throws(() => T8.amountOf({ total_amount: "0x10" }), /total_amount/)
+})
+
+test("a continuous non-event stream cannot manufacture SSE progress", async () => {
+  let fired = false
+  const body = new ReadableStream({
+    start(c) { for (let i = 0; i < 50; i++) c.enqueue(r9enc("xdata: 1\n")) },
+    pull() { return new Promise(() => {}) },
+  })
+  const watched = T8.idleWatchSSE(body, 120, () => { fired = true })
+  const reader = watched.getReader()
+  for (let i = 0; i < 50; i++) await reader.read()
+  await sleep(220)
+  assert.equal(fired, true, "a non-event stream must let the watchdog fire")
+  await reader.cancel().catch(() => {})
+})
+
+test("zero-byte chunks do not reset the SSE watchdog", async () => {
+  let fired = false
+  const body = new ReadableStream({
+    start(c) { c.enqueue(r9enc("data: 1\n")); for (let i = 0; i < 20; i++) c.enqueue(new Uint8Array(0)) },
+    pull() { return new Promise(() => {}) },
+  })
+  const watched = T8.idleWatchSSE(body, 120, () => { fired = true })
+  const reader = watched.getReader()
+  for (let i = 0; i < 21; i++) await reader.read()
+  await sleep(220)
+  assert.equal(fired, true)
+  await reader.cancel().catch(() => {})
+})
+
+test("a foreign site's routine 401 plus a home blip must not discard a live rotation", async () => {
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => saved.push(a.key) } }, magpie: { option: () => 0 } })
+  const orig = globalThis.fetch
+  const NEW = "ms-" + "r9-rotate-live"
+  globalThis.fetch = async (url) => {
+    if (url.includes("/login/info")) return r8json({ success: true }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+    if (url.includes("/balance")) {
+      if (url.startsWith("https://modelscope.cn")) return r8json({ success: false }, 401)
+      return r8json({ Message: "maintenance" }, 503)
+    }
+    return r8json({ success: true })
+  }
+  try {
+    const r = await plugin.auth.checkin(async () => ({ type: "api", key: "ms-" + "r9-original" }))
+    assert.equal(r.outcome, "claimed")
+    assert.deepEqual(saved, [NEW], "an inconclusive issuing-site blip must keep the rotated token")
+  } finally { globalThis.fetch = orig }
+})
+
+test("a 200 failed envelope advances neither the session nor the csrf", async () => {
+  const jar = T8.cookieJarFrom("ms-" + "r9-old-session")
+  jar.set({ getSetCookie: () => ["csrf_token=C1"] }, { ok: true })
+  const h = new Headers()
+  h.append("Set-Cookie", "m_session_id=ms-r9-new-session; Path=/")
+  h.append("Set-Cookie", "csrf_token=C2; Path=/")
+  const fetchImpl = async () => new Response(JSON.stringify({ success: false, code: "risk_control" }), { status: 200, headers: h })
+  const res = await T8.requestJson(SITE, jar, "/openapi/v1/magicubes/balance", { fetchImpl, allowSession: true })
+  assert.equal(res.response.status, 200)
+  assert.equal(jar.token, "ms-" + "r9-old-session", "session must not advance on a failed envelope")
+  assert.equal(jar.csrf(), "C1", "csrf must not advance alone into a new generation")
+})
+
+test("a chunked body over the cap is cancelled on the wire, not buffered whole", async () => {
+  let cancelled = false, pulled = 0
+  const chunk = new Uint8Array(64 * 1024)
+  const body = new ReadableStream({
+    pull(c) { pulled++; if (pulled > 10) { c.close(); return } c.enqueue(chunk) },
+    cancel() { cancelled = true },
+  })
+  const fetchImpl = async () => new Response(body, { status: 200 })
+  const jar = T8.cookieJarFrom(R9_TOKEN)
+  await assert.rejects(() => T8.requestJson(SITE, jar, "/openapi/v1/magicubes/balance", { fetchImpl }), /响应过大/)
+  assert.equal(cancelled, true, "the reader must be cancelled once the cap is exceeded")
+  assert.ok(pulled <= 6, `must stop near the cap, pulled ${pulled}`)
 })
 
 test("cleanup temp state dir", () => {
