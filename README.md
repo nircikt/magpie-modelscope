@@ -64,11 +64,11 @@ node --test test/plugin.test.mjs   # 单元（模拟响应，不发真实请求�
 node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生）
 ```
 
-71 项单元测试 + 32 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+75 项单元测试 + 32 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
 
 ## 变更记录
 
-- **0.3.9**：第六轮自检修复七处真实缺陷——① **取消在请求对象上丢失**：loader 只读 `init.signal`，宿主把 signal 放在 `Request` 上时取消不生效，请求白跑到 50s 首字节超时并误报 504；现在两个来源都合并，已取消则直接 499 且不发网络请求。② **头到达后取消被吞**：原先 headers 一到就摘掉 abort 监听并原样返回响应体，取消后上游流继续产出、占着单并发槽；新增 `cancellableBody`，取消时 `reader.cancel()` 且下游以 `AbortError` 结束（SSE 与非 SSE 都覆盖）。③ **非 SSE 响应体无看门狗**：JSON 头到达后 body 卡死没有任何计时器，现加空闲看门狗（50s 无字节即中止）。④ **HTTP 200 的失败目录被当成功缓存 10 分钟**：`/v1/models` 回 `success:false` 或空 rows 时归一成兜底集合并记为成功，宿主收不到 `fellBack`；现在格式不符即按失败处理（30s 短缓存 + fellBack 标记）。⑤ **取消污染目录缓存**：被取消的目录请求原先把 30s 失败缓存写死，随后健康调用 30s 内全被拒；现在 AbortError 直接抛出、不写缓存。⑥ **签到/额度在双站点上短路与轮换竞态**：`checkinCore` 首站失败即返回，`.ai` 账号被 `.cn` 拒绝就再也不会尝试第二站（还会把账号标成 `signIn:"expired"`）；同时令牌在等锁前捕获，等锁期间发生的轮换被忽略。现在只有最后一站拒绝才判失效，进锁后重读凭据并切换到新令牌（`lockAndRefresh`）。⑦ **工具链路与杂项**：`ctx.abort` 合并而非覆盖 `requestJson` 的 10s 单请求超时；喜欢循环与 1.2s 节拍可被取消（不再白占锁 13s 并谎报成功）；`getAuth` 存储异常返回 503 而非 401 鉴权失败；`Max-Age` 按 RFC 6265 优先于 `Expires`；错误响应不再注入 CSRF cookie；SSE 的 `data:` 被 TCP 分段切开时不再误判空闲。新增 12 项回归测试（71 项全绿）。
+- **0.3.10**：第七轮自检修复 3 处真实缺陷——① **`isAbort` 过宽误杀超时**：`/abort/i` 匹配了 Node `TimeoutError`（"The operation was aborted due to timeout"），导致 `requestJson` 的 10s 单请求超时被当成调用方取消，跳过 30s 目录失败缓存并让 models 工具直接抛错；改为仅认 `name==="AbortError"`。② **卡片动作未走 `lockAndRefresh`**：`auth.action` 仍用旧 `withAccountLock`，等锁期间发生的轮换被忽略，第二个并发 action 拿旧令牌打两站全 401 并报「登录态失效」；改为与 `checkin` 一致的 `lockAndRefresh`。③ **`readSiteData` 部分成功丢失轮换**：balance/login 拿到新 session 但后续 ledger 抛错时，catch 只推入 error 而丢弃 `jar.token`，`usage` 钩子无法持久化新令牌、下次仍从死令牌开始；现在在 catch 中捕获 `jar.token` 变化并挂到抛出的 error 上，`usage` 侧在重抛前调用 `persistRotation`。新增 4 项回归测试（75 项全绿）。
 
 - **0.3.7**：全面自检修复三处真实 bug——① **会话轮换后去重记忆丢失**：`runTasks` 原先只按起始令牌哈希保存已收藏集合，而宿主回写的是轮换后的令牌，下次签到读不到旧记忆 → 重新收藏已收藏目标、白白消耗喜欢次数（#317 死喜欢在轮换场景下复发）。改为同时按起始令牌与最终令牌双键持久化。② **tool 钩子轮换回写丢字段**：`modelscope_status`/`modelscope_checkin` 原先用伪造的 `{type:"api",key}` 记录回写轮换令牌，会抹掉宿主存在账号上的其它字段；新增 `readStoredAuth()` 返回完整记录，回写时合并保留。③ **模型条目缺顶层工具拼写**：`modelEntry` 只写了 `capabilities.toolcall`，缺契约要求的顶层 `toolcall`（动态目录）/`tool_call`（静态 config）——写错位置宿主静默判为不支持工具；补齐两种拼写与顶层 `attachment`。
 - **0.3.6**：功能补全——按各模型权威 `config.json`（`max_position_embeddings`）实测填入 `limit.context`（18 个在用模型；MiniMax-M1-80k 按其服务窗口取 80k，未知模型保持 0 不臆造）；额度卡片显示**真实账号名**（login/info 的 `Data.Name`，按令牌缓存）；新增**同包 tool 钩子** `modelscope_status`/`modelscope_models`/`modelscope_checkin`（复用本插件登录态，透传 `ctx.abort` 55s 信号）。
