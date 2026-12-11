@@ -310,7 +310,7 @@ test("checkin never writes back a rotation that fails to authenticate", async ()
 })
 
 // ── v0.3.4 regression: dead like feature, reasoning, fallback, 429, ordering ──
-import { mkdtempSync, rmSync, readFileSync } from "node:fs"
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import nodePath from "node:path"
 const STATE_TMP = mkdtempSync(nodePath.join(tmpdir(), "msmoli-test-"))
@@ -540,6 +540,131 @@ test("usage exposes a checkin card action only when cardActions is enabled, and 
     const u2 = await off.auth.usage(getAuth)
     assert.equal(u2.actions, undefined)
   } finally { globalThis.fetch = orig }
+})
+
+// ── v0.3.6: context map, account naming, tool hooks ──
+const { CONTEXT_MAP, readStoredToken, nameFromInfo, readSiteData } = __test
+const AUTH_TMP = nodePath.join(STATE_TMP, "plugin-auth.json")
+
+test("modelEntry carries measured context, unknown models stay 0", () => {
+  assert.equal(modelEntry("Qwen/Qwen3.8-27B").limit.context, 262144)
+  assert.equal(modelEntry("MiniMax/MiniMax-M1-80k").limit.context, 80000)
+  assert.equal(modelEntry("deepseek-ai/DeepSeek-V4.1-Flash-1017").limit.context, 1048576)
+  assert.equal(modelEntry("some/Unknown-Model").limit.context, 0)
+  assert.equal(CONTEXT_MAP["ZhipuAI/GLM-4.7-Flash"], 202752)
+})
+
+test("nameFromInfo extracts the account name defensively", () => {
+  assert.equal(nameFromInfo({ Data: { Name: "catnir" } }), "catnir")
+  assert.equal(nameFromInfo({ Data: { NickName: "nick" } }), "nick")
+  assert.equal(nameFromInfo({ data: { FullName: "Full Name" } }), "Full Name")
+  assert.equal(nameFromInfo({ Data: { Name: "  " } }), "")
+  assert.equal(nameFromInfo(null), "")
+  assert.equal(nameFromInfo({ Data: { Name: 42 } }), "")
+})
+
+test("readStoredToken prefers the msmoli-plus account entry", () => {
+  writeFileSync(AUTH_TMP, JSON.stringify({
+    "other-provider": { type: "api", key: "ms-other-key-999" },
+    "msmoli-plus": { type: "api", key: "ms-preferred-key-1" },
+  }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
+  try { assert.equal(readStoredToken(), "ms-preferred-key-1") }
+  finally { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
+})
+
+function siteMock(name) {
+  return async (url, init) => {
+    if (init?.signal?.aborted) throw new Error("aborted")
+    if (url.endsWith("/users/login/info")) return json({ success: true, Data: { Name: name } })
+    if (url.endsWith("/magicubes/balance")) return json({ success: true, data: { available_balance: 7 } })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 3, today_used: 2, amount: 2 }] })
+    if (url.includes("/transactions")) return json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    if (url.endsWith("/models")) return json({ data: [{ id: "Qwen/Qwen3.8-27B" }, { id: "ZhipuAI/GLM-5.2" }] })
+    if (url.includes("/stars")) return json({ Code: 200, Success: true })
+    return json({ success: true, data: {} })
+  }
+}
+
+test("readSiteData surfaces the account name as user", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = siteMock("catnir")
+  try {
+    const data = await readSiteData("ms-user-naming-token")
+    assert.equal(data.user, "catnir")
+    assert.ok(data.windows || data.balance !== undefined)
+  } finally { globalThis.fetch = orig }
+})
+
+test("tool hooks declare valid JSON Schema args and names", async () => {
+  const plugin = await pluginFactory({})
+  assert.ok(plugin.tool && typeof plugin.tool === "object")
+  for (const [name, t] of Object.entries(plugin.tool)) {
+    assert.match(name, /^[A-Za-z0-9_-]{1,48}$/)
+    assert.equal(typeof t.description, "string")
+    assert.equal(t.args.type, "object")
+    assert.equal(t.args.additionalProperties, false)
+    assert.equal(typeof t.execute, "function")
+  }
+})
+
+test("modelscope_models tool lists live models with context", async () => {
+  const plugin = await pluginFactory({})
+  const orig = globalThis.fetch
+  globalThis.fetch = siteMock("catnir")
+  try {
+    const r = await plugin.tool.modelscope_models.execute({}, {})
+    assert.ok(Array.isArray(r.models) && r.models.length >= 2)
+    const q = r.models.find((m) => m.id === "Qwen/Qwen3.8-27B")
+    assert.equal(q.context, 262144)
+    assert.equal(typeof q.reasoning, "boolean")
+  } finally { globalThis.fetch = orig }
+})
+
+test("modelscope_status tool returns balance and account name", async () => {
+  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": { type: "api", key: "ms-status-tool-token" } }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
+  const orig = globalThis.fetch
+  globalThis.fetch = siteMock("catnir")
+  try {
+    const plugin = await pluginFactory({})
+    const r = await plugin.tool.modelscope_status.execute({}, {})
+    assert.equal(r.user, "catnir")
+    assert.ok(r.balance !== undefined)
+  } finally {
+    globalThis.fetch = orig
+    if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev
+  }
+})
+
+test("modelscope_status tool throws when not logged in", async () => {
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = nodePath.join(STATE_TMP, "does-not-exist.json")
+  try {
+    const plugin = await pluginFactory({})
+    await assert.rejects(() => plugin.tool.modelscope_status.execute({}, {}), /未登录/)
+  } finally { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
+})
+
+test("modelscope_checkin tool runs the sign-in core and threads abort", async () => {
+  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": { type: "api", key: "ms-checkin-tool-token" } }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
+  const orig = globalThis.fetch
+  globalThis.fetch = siteMock("catnir")
+  try {
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : null) } })
+    const r = await plugin.tool.modelscope_checkin.execute({}, {})
+    assert.ok(typeof r.message === "string" && r.message.length > 0)
+    // an already-aborted signal must surface as a failure, not a hang
+    const ctrl = new AbortController(); ctrl.abort()
+    await assert.rejects(() => plugin.tool.modelscope_status.execute({}, { abort: ctrl.signal }))
+  } finally {
+    globalThis.fetch = orig
+    if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev
+  }
 })
 
 test("cleanup temp state dir", () => {

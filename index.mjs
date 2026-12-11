@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.5
+// ModelScope Magicube companion for magpie — v0.3.6
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.5 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.6 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -75,6 +75,32 @@ const REASONING_MODELS = new Set([
   "Qwen/Qwen3.8-Flash-Next",
   "Qwen/Qwen4-35B-A3B",
 ])
+
+// Context windows measured 2026-12-11 from each model's authoritative config.json
+// (modelscope.cn/api/v1/models/<id>/repo?FilePath=config.json → max_position_embeddings,
+// or text_config.max_position_embeddings for multimodal). MiniMax-M1-80k is capped to
+// the 80k window its served id encodes (config advertises the 10M architectural max).
+// Models absent here keep limit.context 0 (unknown) rather than a guessed number.
+const CONTEXT_MAP = {
+  "deepseek-ai/DeepSeek-V4-Pro-0813": 1048576,
+  "deepseek-ai/DeepSeek-V4.1-Flash-1017": 1048576,
+  "MiniMax/MiniMax-M1-80k": 80000,
+  "mistralai/Mistral-Large-Instruct-2407": 131072,
+  "opencompass/CompassJudger-1-32B-Instruct": 32768,
+  "Qwen/Qwen3.5-122B-A10B": 262144,
+  "Qwen/Qwen3.5-27B": 262144,
+  "Qwen/Qwen3.5-35B-A3B": 262144,
+  "Qwen/Qwen3.5-397B-A17B": 262144,
+  "Qwen/Qwen3.8-27B": 262144,
+  "Qwen/Qwen3.8-Flash-Next": 262144,
+  "Qwen/Qwen4-35B-A3B": 1048576,
+  "Shanghai_AI_Laboratory/Intern-S2-Preview": 262144,
+  "XGenerationLab/XiYanSQL-QwenCoder-32B-2412": 32768,
+  "XGenerationLab/XiYanSQL-QwenCoder-32B-2504": 32768,
+  "XingChen-AGI/Xing4.1-Preview": 1048576,
+  "ZhipuAI/GLM-5.2": 1048576,
+  "ZhipuAI/GLM-4.7-Flash": 202752,
+}
 
 // Default like targets: models confirmed live on ModelScope API-Inference
 // (measured 2026-12-06 via /v1/models). Unknown or delisted ids are skipped.
@@ -205,6 +231,30 @@ function markStarred(token, ids) {
   }
 }
 
+// Read this plugin's own stored ms- token for tool hooks (no separate login).
+// Prefers the msmoli-plus account entry; falls back to any ms- key in the file.
+function readStoredToken() {
+  try {
+    const file = String(process.env.MODELSCOPE_AUTH_FILE ?? "").trim() || path.join(homedir(), ".config", "magpie", "plugin-auth.json")
+    const raw = JSON.parse(readFileSync(file, "utf8"))
+    const pick = (rec) => (rec && typeof rec.key === "string" && /^ms-[\x21-\x7e]{8,}$/.test(rec.key)) ? rec.key : ""
+    if (!isRecord(raw)) return ""
+    for (const [k, v] of Object.entries(raw)) {
+      if (k === PROVIDER_ID || k.startsWith(`${PROVIDER_ID}#`)) { const t = pick(v); if (t) return t }
+    }
+    let found = ""
+    const walk = (o) => {
+      if (found || !isRecord(o)) return
+      const t = pick(o); if (t) { found = t; return }
+      for (const v of Object.values(o)) walk(v)
+    }
+    walk(raw)
+    return found
+  } catch {
+    return ""
+  }
+}
+
 // ── Set-Cookie ─────────────────────────────────────────────────────────
 function parseSetCookie(header) {
   if (typeof header !== "string") return null
@@ -307,7 +357,7 @@ function modelEntry(id, name = id) {
     status: "active",
     variants: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: 0, output: 0 },
+    limit: { context: CONTEXT_MAP[id] ?? 0, output: 0 },
     modalities: { input: ["text"], output: ["text"] },
     capabilities: {
       temperature: true,
@@ -669,6 +719,26 @@ async function runTasks(site, jar, opts, fetchImpl) {
   return { outcome: "claimed", message: parts.join("；"), rotated: jar.token !== startToken ? jar.token : "" }
 }
 
+// Account display name from login/info (Data.Name), cached per token so the
+// quota card shows the real name instead of "API key …xxxx". Best-effort.
+const userNameCache = new Map()
+function nameFromInfo(body) {
+  const d = body?.Data || body?.data || {}
+  const n = d.Name || d.NickName || d.FullName
+  return typeof n === "string" && n.trim() ? n.trim() : ""
+}
+async function readUserName(site, jar, token, fetchImpl, infoBody) {
+  const k = stateKey(token)
+  if (userNameCache.has(k)) return userNameCache.get(k)
+  let name = infoBody ? nameFromInfo(infoBody) : ""
+  if (!name) {
+    const r = await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true }).catch(() => null)
+    if (r && !unauthorizedOf(r)) name = nameFromInfo(r.body)
+  }
+  if (name) userNameCache.set(k, name)
+  return name
+}
+
 async function readSiteData(token, fetchImpl = fetch) {
   if (!token) throw Object.assign(new Error("缺少 ModelScope 访问令牌"), { signIn: "expired" })
   const failures = []
@@ -686,7 +756,8 @@ async function readSiteData(token, fetchImpl = fetch) {
             const rate = await requestJson(site, jar, RATE_PATH, { fetchImpl }).catch(() => null)
             const rules = await requestJson(site, jar, RULES_PATH, { fetchImpl }).catch(() => null)
             const walked = await readLedger(site, jar, ledger, fetchImpl)
-            return { ...summarize(again.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), rotated: jar.token !== token ? jar.token : "" }
+            const user = await readUserName(site, jar, token, fetchImpl, retry.body)
+            return { ...summarize(again.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), ...(user ? { user } : {}), rotated: jar.token !== token ? jar.token : "" }
           }
         }
         unauthorizedSites++
@@ -700,7 +771,8 @@ async function readSiteData(token, fetchImpl = fetch) {
       const rate = await requestJson(site, jar, RATE_PATH, { fetchImpl }).catch(() => null)
       const rules = await requestJson(site, jar, RULES_PATH, { fetchImpl }).catch(() => null)
       const walked = await readLedger(site, jar, ledger, fetchImpl)
-      return { ...summarize(balance.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), rotated: jar.token !== token ? jar.token : "" }
+      const user = await readUserName(site, jar, token, fetchImpl)
+      return { ...summarize(balance.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), ...(user ? { user } : {}), rotated: jar.token !== token ? jar.token : "" }
     } catch (error) {
       failures.push(error)
     }
@@ -749,12 +821,12 @@ async function MsmoliPlusPlugin(input = {}) {
   const cardActions = input?.magpie?.cardActions === true
   // Shared sign-in + like core, used by both the daily checkin hook and the
   // card action so they behave identically and share the per-account lock.
-  const checkinCore = async (getAuth, token) => {
+  const checkinCore = async (getAuth, token, fetchImpl = fetch) => {
     const failures = []
     for (const site of SITES) {
       const jar = cookieJarFrom(token)
       try {
-        const result = await runTasks(site, jar, { input }, fetch)
+        const result = await runTasks(site, jar, { input }, fetchImpl)
         if (result.signIn) return result
         const rotated = jar.token
         if (rotated && rotated !== token) await persistRotation(getAuth, rotated)
@@ -905,6 +977,49 @@ async function MsmoliPlusPlugin(input = {}) {
         }
       },
     },
+    // Same-package tool hooks (no separate tools package). They reuse this
+    // plugin's stored login; ctx.abort (55s host limit) is threaded into fetch.
+    tool: {
+      modelscope_status: {
+        description: "查询 ModelScope 魔粒余额、今日收支与喜欢/签到任务剩余次数。",
+        args: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_args, ctx = {}) {
+          const token = readStoredToken()
+          if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
+          const sigFetch = ctx.abort ? (u, i) => fetch(u, { ...i, signal: ctx.abort }) : fetch
+          const data = await withAccountLock(stateKey(token), () => readSiteData(token, sigFetch))
+          const { rotated, ...usage } = data
+          if (rotated) await persistRotation(async () => ({ type: "api", key: token }), rotated)
+          return { balance: usage.balance ?? null, plan: usage.plan ?? null, user: usage.user ?? null, windows: usage.windows ?? [] }
+        },
+      },
+      modelscope_models: {
+        description: "列出 ModelScope 当前可用模型及其上下文长度、是否支持思考与工具调用。",
+        args: { type: "object", properties: {}, additionalProperties: false },
+        async execute() {
+          let catalog
+          try { catalog = await cachedCatalog() } catch { catalog = liveFallback() }
+          return {
+            models: Object.values(catalog).map((m) => ({
+              id: m.id, context: m.limit?.context || 0,
+              reasoning: !!m.capabilities?.reasoning, toolcall: !!m.capabilities?.toolcall,
+            })),
+          }
+        },
+      },
+      modelscope_checkin: {
+        description: "立即执行 ModelScope 每日签到与自动喜欢任务（消耗当日喜欢次数，赚取魔粒）。",
+        args: { type: "object", properties: {}, additionalProperties: false },
+        async execute(_args, ctx = {}) {
+          const token = readStoredToken()
+          if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
+          const sigFetch = ctx.abort ? (u, i) => fetch(u, { ...i, signal: ctx.abort }) : fetch
+          const getAuth = async () => ({ type: "api", key: token })
+          const result = await withAccountLock(stateKey(token), () => checkinCore(getAuth, token, sigFetch))
+          return { outcome: result.outcome, message: result.message }
+        },
+      },
+    },
   }
 }
 
@@ -914,8 +1029,8 @@ export const __test = {
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
   readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId,
-  idleWatchSSE, withAccountLock,
+  idleWatchSSE, withAccountLock, readStoredToken, nameFromInfo, readUserName, readSiteData,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
-  REASONING_MODELS, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
+  REASONING_MODELS, CONTEXT_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
 }
 export default MsmoliPlusPlugin

@@ -47,6 +47,21 @@ try {
   ok("loader blocks foreign host", blocked.status === 403)
 } finally { globalThis.fetch = orig }
 
+console.log("model capabilities:")
+ok("measured context filled", T.modelEntry("Qwen/Qwen3.8-27B").limit.context === 262144)
+ok("unknown context stays 0 (no guess)", T.modelEntry("unknown/Model").limit.context === 0)
+ok("five-class capability booleans", typeof T.modelEntry(T.DEFAULT_MODEL).capabilities.input.image === "boolean")
+
+console.log("tool hooks:")
+ok("tool object present", !!plugin.tool && typeof plugin.tool === "object")
+let toolsOk = true
+for (const [name, t] of Object.entries(plugin.tool || {})) {
+  if (!/^[A-Za-z0-9_-]{1,48}$/.test(name)) toolsOk = false
+  if (t.args?.type !== "object" || t.args?.additionalProperties !== false || typeof t.execute !== "function") toolsOk = false
+}
+ok("tool names + JSON Schema args + execute", toolsOk)
+ok("status/models/checkin tools present", ["modelscope_status", "modelscope_models", "modelscope_checkin"].every((n) => typeof plugin.tool?.[n]?.execute === "function"))
+
 console.log("manifest:")
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
 ok("type module", pkg.type === "module")
