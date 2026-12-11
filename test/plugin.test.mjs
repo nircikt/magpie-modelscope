@@ -8,11 +8,13 @@ const SITE = "https://model\u0073cope.cn"
 
 test("accepts only a string API token with the expected prefix", () => {
   assert.equal(tokenOf({ type: "api", key: "ms-abcDEF123" }), "ms-abcDEF123")
-  assert.equal(tokenOf({ type: "api", key: "  ms-token  " }), "ms-token")
-  assert.equal(tokenOf({ type: "oauth", key: "ms-token" }), "")
-  assert.equal(tokenOf({ type: "api", key: ["ms-token"] }), "")
+  assert.equal(tokenOf({ type: "api", key: "  ms-token-value  " }), "ms-token-value")
+  assert.equal(tokenOf({ type: "oauth", key: "ms-token-value" }), "")
+  assert.equal(tokenOf({ type: "api", key: ["ms-token-value"] }), "")
   assert.equal(tokenOf({ type: "api", key: "not-a-token" }), "")
   assert.equal(tokenOf({ type: "api", key: "ms-bad\nvalue" }), "")
+  // One shape everywhere: a key too short for the tools is not a chat key either.
+  assert.equal(tokenOf({ type: "api", key: "ms-short" }), "")
 })
 
 test("recognizes API response envelopes without accepting unmarked bodies", () => {
@@ -67,15 +69,18 @@ test("parses deletion semantics out of Set-Cookie", () => {
 
 test("cookie jar only rotates the session on a signed-in response", () => {
   const jar = cookieJarFrom("ms-original-token")
-  const headers = { getSetCookie: () => ["m_session_id=ms-rotated; Path=/", "csrf_token=a%2Fb; Path=/"] }
+  const headers = { getSetCookie: () => ["m_session_id=ms-rotated-token; Path=/", "csrf_token=a%2Fb; Path=/"] }
   assert.equal(jar.set(headers, { allowSession: false }), false)
   assert.equal(jar.token, "ms-original-token")
   assert.equal(jar.set(headers, { allowSession: true }), true)
-  assert.equal(jar.token, "ms-rotated")
+  assert.equal(jar.token, "ms-rotated-token")
   assert.equal(jar.csrf(), "a/b")
   // a deleting cookie never replaces a working session
   jar.set({ getSetCookie: () => ["m_session_id=; Max-Age=0"] }, { allowSession: true })
-  assert.equal(jar.token, "ms-rotated")
+  assert.equal(jar.token, "ms-rotated-token")
+  // a malformed session value must not poison the run either
+  jar.set({ getSetCookie: () => ["m_session_id=ms-x; Path=/"] }, { allowSession: true })
+  assert.equal(jar.token, "ms-rotated-token")
 })
 
 test("summarizes ledger, rate limit and remaining task counters", () => {
@@ -313,6 +318,7 @@ test("checkin never writes back a rotation that fails to authenticate", async ()
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import nodePath from "node:path"
+import { getEventListeners } from "node:events"
 const STATE_TMP = mkdtempSync(nodePath.join(tmpdir(), "msmoli-test-"))
 process.env.MODELSCOPE_STATE_DIR = STATE_TMP
 const { duplicateOf, modelEntry, REASONING_MODELS, FELL_BACK, resetCatalogCache, markStarred, readStarred, likeCandidates } = __test
@@ -1652,6 +1658,366 @@ test("a chunked body over the cap is cancelled on the wire, not buffered whole",
   await assert.rejects(() => T8.requestJson(SITE, jar, "/openapi/v1/magicubes/balance", { fetchImpl }), /响应过大/)
   assert.equal(cancelled, true, "the reader must be cancelled once the cap is exceeded")
   assert.ok(pulled <= 6, `must stop near the cap, pulled ${pulled}`)
+})
+
+// ── Round 10 regressions: rotation history, in-lock writeback, expected-key guard ──
+const R10 = __test
+
+test("a rotation carries the whole starred history, not just this run's new ids", async () => {
+  R10.resetCatalogCache()
+  const OLD = "ms-" + "r10-hist-old", NEW = "ms-" + "r10-hist-new"
+  const HISTORY = ["Qwen/Old-One", "Qwen/Old-Two"]
+  R10.markStarred(OLD, HISTORY)
+  const FRESH = "Qwen/Qwen3.8-27B"
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    if (url.endsWith("/users/login/info")) return r8json({ success: true }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 5, today_used: 0, amount: 2 }] })
+    if (url.includes("/stars") && init?.method === "PUT") return r8json({ Code: 200, Success: true })
+    return r8json({ success: true, data: {} })
+  }
+  try {
+    const jar = R10.cookieJarFrom(OLD)
+    const opts = { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? FRESH : null) } } }
+    const r = await R10.runTasks(SITE, jar, opts, globalThis.fetch)
+    assert.equal(r.rotated, NEW)
+    const underNew = R10.readStarred(NEW)
+    for (const id of HISTORY) assert.ok(underNew.has(id), `history ${id} must survive the rotation`)
+    assert.ok(underNew.has(FRESH), "the newly starred id must be recorded too")
+  } finally { globalThis.fetch = orig; R10.resetCatalogCache() }
+})
+
+test("usage writes a failing-read rotation back inside the lock, not after it", async () => {
+  const OLD = "ms-" + "r10-lock-old", NEW = "ms-" + "r10-lock-new"
+  let current = OLD, ledgerCalls = 0, validated = false
+  const store = { type: "api", key: OLD }
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { store.key = a.key } } } })
+  const getAuth = async () => ({ ...store })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
+    if (url.includes("/balance")) {
+      if (tok !== current) return r8json({ Code: "10010101003", Message: "user not logged in" }, 401)
+      if (current === OLD) { current = NEW; return r8json({ success: true, data: { available_balance: 100 } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` }) }
+      // The validation hop is slow: a writeback outside the lock would let the
+      // queued second call re-read the dead OLD token and report it expired.
+      if (!validated) { validated = true; await sleep(40) }
+      return r8json({ success: true, data: { available_balance: 100 } })
+    }
+    if (url.includes("/transactions")) {
+      if (++ledgerCalls === 1) throw new Error("ledger bounce")
+      return r8json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    }
+    return r8json({ success: true })
+  }
+  try {
+    const [a, b] = await Promise.all([plugin.auth.usage(getAuth), plugin.auth.usage(getAuth)])
+    assert.ok(a.error, "the first read failed on the ledger")
+    assert.equal(store.key, NEW, "the rotation must be persisted")
+    assert.ok(!b.error, `the queued call must not see the dead token: ${JSON.stringify(b).slice(0, 160)}`)
+    assert.notEqual(b.signIn, "expired")
+    assert.equal(b.balance, "100 魔粒可用")
+  } finally { globalThis.fetch = orig }
+})
+
+test("a re-login during validation is not clobbered by the rotation writeback", async () => {
+  const OLD = "ms-" + "r10-guard-old", NEW = "ms-" + "r10-guard-new", USER = "ms-" + "r10-user-relogin"
+  const store = { type: "api", key: OLD }
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { saved.push(a.key); store.key = a.key } } } })
+  const getAuth = async () => ({ ...store })
+  const orig = globalThis.fetch
+  let switched = false
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
+    if (url.includes("/balance")) {
+      if (tok === OLD) return r8json({ success: true, data: { available_balance: 100 } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+      // The user signs in to another account while the rotation is validated.
+      if (!switched) { switched = true; store.key = USER }
+      return r8json({ success: true, data: { available_balance: 100 } })
+    }
+    if (url.includes("/transactions")) throw new Error("ledger bounce")
+    return r8json({ success: true })
+  }
+  try {
+    const out = await plugin.auth.usage(getAuth)
+    assert.ok(out.error)
+    assert.deepEqual(saved, [], "the user's new credential must not be overwritten")
+    assert.equal(store.key, USER)
+  } finally { globalThis.fetch = orig }
+})
+
+test("an unanswered login recheck is not a site refusal", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.includes("/balance")) return r8json({ Code: "10010101003", Message: "user not logged in" }, 401)
+    if (url.includes("/login/info")) throw new Error("recheck timeout")
+    return r8json({ success: true })
+  }
+  try {
+    await assert.rejects(() => R10.readSiteData("ms-" + "r10-recheck-old"), (e) => e?.signIn !== "expired")
+  } finally { globalThis.fetch = orig }
+})
+
+test("a 403 risk answer during validation does not discard a live rotation", async () => {
+  const NEW = "ms-" + "r10-403-live"
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => saved.push(a.key) } }, magpie: { option: () => 0 } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.includes("/login/info")) return r8json({ success: true }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+    if (url.includes("/balance")) return r8json({ Message: "csrf token expired" }, 403)
+    return r8json({ success: true })
+  }
+  try {
+    const r = await plugin.auth.checkin(async () => ({ type: "api", key: "ms-" + "r10-403-original" }))
+    assert.equal(r.outcome, "claimed")
+    assert.deepEqual(saved, [NEW], "a CSRF/risk 403 is not a dead credential")
+  } finally { globalThis.fetch = orig }
+})
+
+test("status tool persists a rotation discovered by a failing read", async () => {
+  const OLD = "ms-" + "r10-status-old", NEW = "ms-" + "r10-status-new"
+  const authFile = nodePath.join(STATE_TMP, "plugin-auth-r10.json")
+  writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: OLD } }), "utf8")
+  const prevFile = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = authFile
+  const saved = []
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { saved.push(a.key); writeFileSync(authFile, JSON.stringify({ "msmoli-plus": a }), "utf8") } } } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.includes("/balance")) return r8json({ success: true, data: { available_balance: 100 } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+    if (url.includes("/transactions")) throw new Error("ledger bounce")
+    return r8json({ success: true })
+  }
+  try {
+    await assert.rejects(() => plugin.tool.modelscope_status.execute({}))
+    assert.ok(saved.includes(NEW), JSON.stringify(saved))
+  } finally {
+    globalThis.fetch = orig
+    if (prevFile === undefined) delete process.env.MODELSCOPE_AUTH_FILE
+    else process.env.MODELSCOPE_AUTH_FILE = prevFile
+  }
+})
+
+test("a cancelled tool call does not keep validating a rotation", async () => {
+  const OLD = "ms-" + "r10-cancel-old", NEW = "ms-" + "r10-cancel-new"
+  const authFile = nodePath.join(STATE_TMP, "plugin-auth-r10-cancel.json")
+  writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: OLD } }), "utf8")
+  const prevFile = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = authFile
+  const ctrl = new AbortController()
+  let balances = 0
+  const plugin = await pluginFactory({ client: { auth: { set: async () => {} } } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.includes("/balance")) {
+      balances++
+      ctrl.abort()
+      return r8json({ success: true, data: { available_balance: 100 } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+    }
+    if (url.includes("/transactions")) return r8json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    return r8json({ success: true })
+  }
+  try {
+    await assert.rejects(() => plugin.tool.modelscope_status.execute({}, { abort: ctrl.signal }))
+    assert.equal(balances, 1, "validation must not fire site requests after the abort")
+  } finally {
+    globalThis.fetch = orig
+    if (prevFile === undefined) delete process.env.MODELSCOPE_AUTH_FILE
+    else process.env.MODELSCOPE_AUTH_FILE = prevFile
+  }
+})
+
+test("the hop budget cannot write back an unconfirmed final rotation", async () => {
+  const chain = ["ms-r10-hop-aaaa", "ms-r10-hop-bbbb", "ms-r10-hop-cccc", "ms-r10-hop-dddd", "ms-r10-hop-eeee"]
+  let stored = chain[0]
+  const plugin = await pluginFactory({ client: { auth: { set: async (a) => { stored = a.key } } } })
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const tok = (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
+    if (url.includes("/balance")) {
+      const next = chain[chain.indexOf(tok) + 1] || chain.at(-1)
+      return r8json({ success: true, data: { available_balance: 1 } }, 200, { "Set-Cookie": `m_session_id=${next}; Path=/` })
+    }
+    if (url.includes("/transactions")) return r8json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+    return r8json({ success: true })
+  }
+  try {
+    await plugin.auth.usage(async () => ({ type: "api", key: stored }))
+    assert.equal(stored, chain[0], "a value no site ever confirmed must not be saved")
+  } finally { globalThis.fetch = orig }
+})
+
+test("checkin and action answer the contract when the hop cap is hit", async () => {
+  const plugin = await pluginFactory({})
+  let n = 0
+  const getAuth = async () => ({ type: "api", key: `ms-r10-hopcap-${++n}` })
+  const c = await plugin.auth.checkin(getAuth)
+  assert.equal(c.outcome, "failed")
+  assert.ok(typeof c.message === "string" && c.message.length > 0)
+  const a = await plugin.auth.action(getAuth, null, { id: "checkin" })
+  assert.ok(typeof a.message === "string" && a.message.length > 0)
+})
+
+test("an explicit csrf deletion clears the jar; a live empty cookie is kept", () => {
+  const jar = R10.cookieJarFrom("ms-" + "r10-csrf-token")
+  jar.set({ getSetCookie: () => ["csrf_token=C1; Path=/"] }, { ok: true })
+  assert.equal(jar.csrf(), "C1")
+  jar.set({ getSetCookie: () => ["csrf_token=; Max-Age=0"] }, { ok: true })
+  assert.equal(jar.csrf(), "", "a cleared csrf must not keep sending a dead token")
+  assert.equal(R10.parseSetCookie("source=; Max-Age=60").deleted, false)
+})
+
+test("settled account locks are dropped instead of accumulating", async () => {
+  const key = "r10-lock-cleanup"
+  await R10.withAccountLock(key, async () => 1)
+  await sleep(5)
+  assert.ok(!globalThis.__msmoliAccountLocks.has(key), "the settled tail must be removed")
+})
+
+test("a rotation with no new likes still migrates the starred history", async () => {
+  R10.resetCatalogCache()
+  const OLD = "ms-" + "r10-mig-old", NEW = "ms-" + "r10-mig-new"
+  R10.markStarred(OLD, ["Qwen/History-One"])
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.endsWith("/users/login/info")) return r8json({ success: true }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 0, today_used: 10, amount: 2 }] })
+    return r8json({ success: true, data: {} })
+  }
+  try {
+    const r = await R10.runTasks(SITE, R10.cookieJarFrom(OLD), { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 5 : null) } } }, globalThis.fetch)
+    assert.equal(r.rotated, NEW)
+    assert.ok(R10.readStarred(NEW).has("Qwen/History-One"), "history must follow a rotation even with zero new likes")
+  } finally { globalThis.fetch = orig; R10.resetCatalogCache() }
+})
+
+test("an exhausted target pool with quota left does not claim the quota is used up", async () => {
+  R10.resetCatalogCache()
+  const TOK = "ms-" + "r10-pool-token"
+  R10.markStarred(TOK, ["Qwen/Already-Starred"])
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 5, today_used: 0, amount: 2 }] })
+    return r8json({ success: true, data: {} })
+  }
+  try {
+    const opts = { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 3 : k === "like_models" ? "Qwen/Already-Starred" : null) } } }
+    const r = await R10.runTasks(SITE, R10.cookieJarFrom(TOK), opts, globalThis.fetch)
+    assert.match(r.message, /可用喜欢目标已用完/)
+    assert.ok(!/今日喜欢次数已用完/.test(r.message), r.message)
+  } finally { globalThis.fetch = orig; R10.resetCatalogCache() }
+})
+
+test("a streak of model-level 4xx is not a site outage", async () => {
+  R10.resetCatalogCache()
+  const orig = globalThis.fetch
+  let puts = 0
+  globalThis.fetch = async (url) => {
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 10, today_used: 0, amount: 2 }] })
+    if (url.includes("/dolphin/models")) return r8json({ Success: true, Data: { Model: { Models: Array.from({ length: 30 }, (_, i) => ({ Path: `o${i}`, Name: `m${i}` })) } } })
+    if (url.includes("/stars")) { puts++; return r8json({ Message: "model not found" }, 404) }
+    return r8json({ success: true })
+  }
+  try {
+    const r = await R10.runTasks(SITE, R10.cookieJarFrom("ms-" + "r10-4xx-token"), { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 3 : null) } } }, globalThis.fetch)
+    assert.ok(!/站点暂时不可用/.test(r.message), r.message)
+    assert.match(r.message, /跳过 \d+ 个不可用模型/)
+    assert.ok(puts > 3, `the attempt cap, not the outage breaker, bounds this: ${puts}`)
+  } finally { globalThis.fetch = orig; R10.resetCatalogCache() }
+})
+
+test("used% and amount/limit agree when overspending with balance left", () => {
+  const day = `${r8day()} 10:00:00`
+  const balance = { success: true, data: { available_balance: 100 } }
+  const ledger = { success: true, data: { records: [
+    { id: 1, type: "EARN", total_amount: 10, gmt_created: day },
+    { id: 2, type: "SPEND_CONFIRM", total_amount: 30, gmt_created: day },
+  ], total: 2, page_size: 50 } }
+  const w = R10.summarize(balance, ledger, {}, { success: true, data: [] }).windows[0]
+  assert.equal(w.used, Math.min(100, Math.round((w.amount / w.limit) * 10000) / 100))
+})
+
+test("a duplicated like_models entry is only attempted once", async () => {
+  R10.resetCatalogCache()
+  const orig = globalThis.fetch
+  let puts = 0
+  globalThis.fetch = async (url, init = {}) => {
+    if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 5, today_used: puts, amount: 2 }] })
+    if (url.includes("/stars") && init?.method === "PUT") { puts++; return r8json({ Code: 200, Success: true }) }
+    return r8json({ success: true, data: {} })
+  }
+  try {
+    const opts = { input: { magpie: { option: (_p, k) => (k === "auto_likes" ? 2 : k === "like_models" ? "Qwen/Qwen3.8-27B,Qwen/Qwen3.8-27B" : null) } } }
+    await R10.runTasks(SITE, R10.cookieJarFrom("ms-" + "r10-dup-token"), opts, globalThis.fetch)
+    assert.equal(puts, 1, "a repeated override id must not spend a second PUT")
+  } finally { globalThis.fetch = orig; R10.resetCatalogCache() }
+})
+
+test("two identical id-less grants on one page are both counted", async () => {
+  const row = { type: "EARN", total_amount: 2, gmt_created: `${r8day()} 10:00:00` }
+  const first = { response: { ok: true }, body: { success: true, data: { records: [row, { ...row }], total: 2, page_size: 50 } } }
+  const walked = await R10.readLedger(SITE, R10.cookieJarFrom(R9_TOKEN), first, async () => { throw new Error("no further pages") })
+  assert.equal(walked.body.data.records.length, 2)
+  assert.equal(walked.partial, false)
+})
+
+test("the starred store prunes old rotation keys and keeps the newest", () => {
+  for (let i = 0; i < 40; i++) R10.markStarred(`ms-r10-prune-${String(i).padStart(2, "0")}`, [`Qwen/M${i}`])
+  const j = JSON.parse(readFileSync(R10.starredFile(), "utf8"))
+  assert.ok(Object.keys(j).length <= 32, `keys must be bounded, got ${Object.keys(j).length}`)
+  assert.ok(R10.readStarred("ms-r10-prune-39").has("Qwen/M39"))
+})
+
+test("a declared-oversized body is cancelled, not left checked out", async () => {
+  let cancelled = false
+  const body = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(8)) }, cancel() { cancelled = true } })
+  const fetchImpl = async () => new Response(body, { status: 200, headers: { "content-length": "1048576" } })
+  await assert.rejects(() => R10.requestJson(SITE, R10.cookieJarFrom(R9_TOKEN), "/openapi/v1/magicubes/balance", { fetchImpl }), /响应过大/)
+  assert.equal(cancelled, true, "the Content-Length precheck must release the body too")
+})
+
+test("catalog requests send a bare Origin, not a path", async () => {
+  R10.resetCatalogCache()
+  let seen = null
+  const fetchImpl = async (url, init = {}) => {
+    seen = { url, origin: init.headers?.Origin, referer: init.headers?.Referer }
+    return r8json({ data: [{ id: "Qwen/Qwen3.5-35B-A3B" }] })
+  }
+  try {
+    await R10.cachedCatalog(fetchImpl)
+    assert.equal(seen.origin, "https://api-inference.modelscope.cn")
+    assert.ok(seen.url.endsWith("/v1/models"))
+  } finally { R10.resetCatalogCache() }
+})
+
+test("a padded catalog id is normalized, not rejected as an outage", async () => {
+  R10.resetCatalogCache()
+  const fetchImpl = async () => r8json({ data: [{ id: "  Qwen/Qwen3.5-35B-A3B  " }] })
+  try {
+    const cat = await R10.cachedCatalog(fetchImpl)
+    assert.ok(cat["Qwen/Qwen3.5-35B-A3B"], "the validity gate must use the same trimmed id catalogFrom accepts")
+  } finally { R10.resetCatalogCache() }
+})
+
+test("the default model is in the live set the catalog gates on", () => {
+  assert.ok(R10.LIVE_MODEL_SET.has(R10.DEFAULT_MODEL))
+  assert.ok(R10.LIVE_MODELS.includes(R10.DEFAULT_MODEL))
+})
+
+test("the mergeSignals fallback detaches its listeners once the merged abort fires", () => {
+  const any = AbortSignal.any
+  try {
+    AbortSignal.any = undefined
+    const a = new AbortController(), b = new AbortController()
+    const merged = R10.mergeSignals([a.signal, b.signal])
+    assert.ok(merged && !merged.aborted)
+    assert.ok(getEventListeners(b.signal, "abort").length > 0, "the fallback must mirror the other source")
+    a.abort()
+    assert.equal(merged.aborted, true)
+    assert.equal(getEventListeners(b.signal, "abort").length, 0, "our listener must not stay on the caller's signal")
+  } finally { AbortSignal.any = any }
 })
 
 test("cleanup temp state dir", () => {

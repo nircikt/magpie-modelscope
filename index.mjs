@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.13
+// ModelScope Magicube companion for magpie — v0.3.14
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -6,7 +6,7 @@
 // site's own counters.
 
 import { homedir } from "node:os"
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs"
+import { readFileSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from "node:fs"
 import { createHash } from "node:crypto"
 import path from "node:path"
 
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.13 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.14 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -64,7 +64,7 @@ const LIVE_MODELS = [
   "ZhipuAI/GLM-4.7-Flash", // 429 during the probe = rate-limited, not unavailable
 ]
 const LIVE_MODEL_SET = new Set(LIVE_MODELS)
-if (!LIVE_MODEL_SET.has(DEFAULT_MODEL)) LIVE_MODELS.push(DEFAULT_MODEL)
+if (!LIVE_MODEL_SET.has(DEFAULT_MODEL)) { LIVE_MODELS.push(DEFAULT_MODEL); LIVE_MODEL_SET.add(DEFAULT_MODEL) }
 
 // Models measured emitting reasoning tokens (usage.jsonl, 2026-12-06..11):
 // declaring reasoning:false on these hid the thinking capability from the host.
@@ -148,7 +148,11 @@ function withAccountLock(key, fn) {
   // Call fn with no arguments regardless of whether the previous holder
   // resolved or rejected — a rejection reason must never leak into the next task.
   const run = prev.then(() => fn(), () => fn())
-  accountLocks.set(key, run.then(() => {}, () => {}))
+  const tail = run.then(() => {}, () => {})
+  accountLocks.set(key, tail)
+  // Every rotation mints a new key; drop the entry once it is the settled tail
+  // so a long-lived process does not accumulate dead locks.
+  tail.then(() => { if (accountLocks.get(key) === tail) accountLocks.delete(key) })
   return run
 }
 
@@ -217,10 +221,18 @@ function mergeSignals(signals) {
   if (live.length <= 1) return live[0] ?? null
   if (typeof AbortSignal.any === "function") return AbortSignal.any(live)
   const ctrl = new AbortController()
+  const attached = []
+  const onAbort = () => ctrl.abort()
   for (const s of live) {
     if (s.aborted) { ctrl.abort(); break }
-    s.addEventListener("abort", () => ctrl.abort(), { once: true })
+    s.addEventListener("abort", onAbort, { once: true })
+    attached.push(s)
   }
+  // The caller's signal outlives this request: drop our listeners once the
+  // merged controller has fired, or a reused signal accumulates one per call.
+  ctrl.signal.addEventListener("abort", () => {
+    for (const s of attached) s.removeEventListener("abort", onAbort)
+  }, { once: true })
   return ctrl.signal
 }
 
@@ -253,10 +265,13 @@ function cancellableBody(body, signal, detach) {
   })
 }
 
+// One validity shape for every entry point (chat loader, stored-auth reader,
+// rotation writeback): a key chat accepts must not make the tools say "未登录".
+const TOKEN_SHAPE = /^ms-[\x21-\x7e]{8,}$/
 function tokenOf(auth) {
   if (auth?.type !== "api" || typeof auth.key !== "string") return ""
   const key = auth.key.trim()
-  return /^ms-[\x21-\x7e]+$/.test(key) ? key : ""
+  return TOKEN_SHAPE.test(key) ? key : ""
 }
 
 function okEnvelope(body) {
@@ -292,6 +307,10 @@ function readStarred(token) {
   }
 }
 
+// Rotations mint a new key every time; without pruning the file grows without
+// bound (the per-key cap only bounds one account's list). Keep the most recent
+// keys — insertion order is recency order because each write re-appends its key.
+const STARRED_MAX_KEYS = 32
 function markStarred(token, ids) {
   if (!ids?.length) return
   const key = stateKey(token)
@@ -299,15 +318,19 @@ function markStarred(token, ids) {
   try { j = JSON.parse(readFileSync(starredFile(), "utf8")) } catch { j = {} }
   if (!isRecord(j)) j = {}
   const prev = Array.isArray(j[key]) ? j[key] : []
+  delete j[key]
   j[key] = [...new Set([...prev, ...ids])].slice(-2000)
+  const keys = Object.keys(j)
+  if (keys.length > STARRED_MAX_KEYS) for (const old of keys.slice(0, keys.length - STARRED_MAX_KEYS)) delete j[old]
+  const file = starredFile()
+  const tmp = `${file}.${process.pid}.tmp`
   try {
     mkdirSync(stateDir(), { recursive: true })
-    const file = starredFile()
-    const tmp = `${file}.${process.pid}.tmp`
     writeFileSync(tmp, JSON.stringify(j), "utf8")
     renameSync(tmp, file)
   } catch {
     // best effort: a failed write only means some targets are retried next run
+    try { unlinkSync(tmp) } catch {}
   }
 }
 
@@ -321,7 +344,7 @@ function readStoredAuth() {
     const raw = JSON.parse(readFileSync(file, "utf8"))
     // Same normalization as tokenOf: a pasted key with a trailing newline must
     // not make the tool hooks report "未登录" while chat and usage work.
-    const valid = (rec) => isRecord(rec) && typeof rec.key === "string" && /^ms-[\x21-\x7e]{8,}$/.test(rec.key.trim())
+    const valid = (rec) => isRecord(rec) && typeof rec.key === "string" && TOKEN_SHAPE.test(rec.key.trim())
     const normalized = (rec) => ({ ...rec, key: rec.key.trim() })
     if (!isRecord(raw)) return null
     for (const [k, v] of Object.entries(raw)) {
@@ -367,7 +390,9 @@ function parseSetCookie(header) {
   // RFC 6265 §5.2.2: Max-Age takes precedence; a stale Expires must not
   // invalidate a cookie that explicitly says it is still alive.
   let deleted = maxAge === null ? expired : !maxAge
-  if (value === "") deleted = true
+  // RFC 6265 allows an empty cookie value; only a non-positive lifetime (or no
+  // Max-Age at all) makes an empty value a deletion.
+  if (value === "" && maxAge !== true) deleted = true
   return { name, value, deleted }
 }
 
@@ -385,14 +410,21 @@ function cookieJarFrom(token) {
       if (!parsed || parsed.deleted) continue
       if (parsed.name === "m_session_id") {
         if (!allowSession) continue
-        // Defense in depth: a non-ms- value must never poison the jar (the
-        // writeback gate also rejects it, but keep the run itself clean).
-        if (!/^ms-/.test(parsed.value)) continue
+        // Defense in depth: the run gate is the SAME shape the writeback gate
+        // accepts, so a malformed value can neither poison this run's requests
+        // nor survive as a "rotation" the writeback would then refuse.
+        if (!/^ms-[\x21-\x7e]{8,}$/.test(parsed.value)) continue
         if (jar.get("m_session_id") !== parsed.value) rotated = true
         jar.set("m_session_id", parsed.value)
       } else if (setCookieNames.has(parsed.name) && ok) {
         jar.set(parsed.name, parsed.value)
       }
+    }
+    // An explicit deletion of a non-session cookie must clear it: keeping a
+    // stale csrf_token sends a dead X-CSRF-TOKEN on every later write.
+    for (const raw of values) {
+      const parsed = parseSetCookie(raw)
+      if (parsed?.deleted && parsed.name !== "m_session_id" && setCookieNames.has(parsed.name)) jar.delete(parsed.name)
     }
     return rotated
   }
@@ -417,7 +449,9 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
     Accept: "application/json",
     "User-Agent": UA,
     Referer: `${site}/`,
-    Origin: site,
+    // RFC 6454: an origin is scheme://host[:port] — never a path. `site` is
+    // API_BASE (…/v1) for catalog reads, which would emit an invalid Origin.
+    Origin: new URL(site).origin,
   }
   const cookie = jar.header()
   if (cookie) headers.Cookie = cookie
@@ -432,7 +466,12 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
   const length = Number(response.headers?.get?.("content-length") ?? NaN)
-  if (Number.isFinite(length) && length > MAX_BODY) throw new Error("响应过大")
+  // Same wire discipline as the chunked path: a declared-oversized body must be
+  // cancelled, not left checked out until GC.
+  if (Number.isFinite(length) && length > MAX_BODY) {
+    await response.body?.cancel?.().catch(() => {})
+    throw new Error("响应过大")
+  }
   // Cap on the WIRE, not after buffering: a chunked body with no Content-Length
   // must be cancelled the moment it exceeds MAX_BODY, not fully read into heap.
   let text
@@ -517,7 +556,9 @@ async function fetchCatalog(fetchImpl = fetch) {
   if (!response.ok) throw new Error(`ModelScope 模型目录 HTTP ${response.status}`)
   // A 200 carrying a failed envelope is an outage too: without this the empty
   // body normalized to the fallback set was cached as a live success for 10min.
-  if (!Array.isArray(body?.data) || !body.data.some((row) => LIVE_MODEL_SET.has(row?.id))) throw new Error("ModelScope 模型目录响应格式不符合预期")
+  // Gate on the same normalized id catalogFrom accepts, or a padded-but-usable
+  // catalog is discarded as an outage and cycles the negative cache forever.
+  if (!Array.isArray(body?.data) || !body.data.some((row) => LIVE_MODEL_SET.has(typeof row?.id === "string" ? row.id.trim() : ""))) throw new Error("ModelScope 模型目录响应格式不符合预期")
   return catalogFrom(body)
 }
 
@@ -668,7 +709,9 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
       name: "魔粒",
       used,
       amount: spent,
-      limit: earned,
+      // Same denominator the percentage used, so a host recomputing
+      // amount/limit never disagrees with `used` (overspend with balance left).
+      limit: denominator,
       unit: "魔粒",
       display: notes.join(" · "),
       ...(earliest ? { resetsAt: earliest } : {}),
@@ -692,20 +735,25 @@ const rowKeyOf = (row) => {
   const id = row?.id ?? row?.transaction_id ?? row?.serial_no
   return id !== undefined && id !== null && String(id) !== "" ? `id:${id}` : `row:${JSON.stringify(row)}`
 }
+// The whole-row fallback key exists for the page-window shift, not for merging
+// two legitimately identical rows on the SAME page (same second, same amount,
+// no id): those are two real grants and must both be counted.
+const isFallbackKey = (key) => key.startsWith("row:")
 
 async function readLedger(site, jar, first, fetchImpl) {
   const firstData = pageData(first)
-  const seen = new Set()
+  const seen = new Map()
   const records = []
-  const take = (rows) => {
+  const take = (rows, page) => {
     for (const row of rows) {
       const key = rowKeyOf(row)
-      if (seen.has(key)) continue
-      seen.add(key)
+      const firstPage = seen.get(key)
+      if (firstPage !== undefined && (!isFallbackKey(key) || firstPage < page)) continue
+      if (firstPage === undefined) seen.set(key, page)
       records.push(row)
     }
   }
-  take(firstData.records)
+  take(firstData.records, 1)
   const total = numeric(firstData.total) ? Number(firstData.total) : null
   const advertisedPageSize = numeric(firstData.page_size) ? Number(firstData.page_size) : PAGE_SIZE
   const pageSize = Math.max(1, Math.min(PAGE_SIZE, advertisedPageSize))
@@ -721,7 +769,7 @@ async function readLedger(site, jar, first, fetchImpl) {
     const nextData = pageData(next)
     lastRaw = nextData.records.length
     if (lastRaw === 0) break
-    take(nextData.records)
+    take(nextData.records, page)
     if (lastRaw < pageSize) break
   }
   // Only a known total short of the rows read, or the page cap, means partial.
@@ -831,7 +879,7 @@ async function likePoolIds(fetchImpl = fetch) {
 // this account already starred.
 async function likeCandidates(opts, starred, fetchImpl) {
   const override = listOf(optionOf(opts.input, "like_models", null), null)
-  if (override) return override.filter((m) => validModelId(m) && !starred.has(m))
+  if (override) return [...new Set(override)].filter((m) => validModelId(m) && !starred.has(m))
   let catalogIds = []
   try { catalogIds = await likePoolIds(fetchImpl) } catch {
     try { catalogIds = Object.keys(await cachedCatalog(fetchImpl)) } catch { catalogIds = [] }
@@ -878,9 +926,11 @@ async function runTasks(site, jar, opts, fetchImpl) {
   let consecutiveFail = 0
   let breakerTripped = false
   let cancelled = false
+  let remainToday = null
   if (want > 0) {
     const likeRule = before.get("interaction_like")
     const remain = likeRule && numeric(likeRule.today_remain) ? Number(likeRule.today_remain) : null
+    remainToday = remain
     const budget = remain === null ? want : Math.min(want, remain)
     if (budget <= 0) {
       parts.push(remain === 0 ? "今日喜欢次数已用完" : "今日无可用喜欢次数")
@@ -919,7 +969,10 @@ async function runTasks(site, jar, opts, fetchImpl) {
           if (res.response.ok && okEnvelope(res.body)) { done++; newly.push(model); consecutiveFail = 0 }
           else if (duplicateOf(res.body)) { already++; newly.push(model); consecutiveFail = 0 }
           else if (res.response.status >= 500) { siteErrors++; consecutiveFail++ }
-          else { skipped++; consecutiveFail++ }
+          // A model-level 4xx (delisted, no permission) is NOT a site outage:
+          // counting it tripped the breaker on a healthy site and misreported
+          // "站点暂时不可用". The attempt cap already bounds the waste.
+          else { skipped++ }
         } catch {
           // Transport failure: the SITE is unreachable, the model is fine.
           siteErrors++; consecutiveFail++
@@ -963,7 +1016,10 @@ async function runTasks(site, jar, opts, fetchImpl) {
       if (likeGain > 0) parts.push(`自动喜欢入账 ${likeGain} 次${amt !== null && amt > 0 ? `（约 ${money(likeGain * amt)} 魔粒）` : ""}`)
       else if (already > 0) parts.push(`自动喜欢 ${already} 个目标已收藏过，已跳过并记住`)
       else if (attempts > 0) parts.push(`自动喜欢 ${attempts} 次未增加入账`)
-      else parts.push("今日喜欢次数已用完")
+      // Only the site's own zero quota means "exhausted". An empty target pool
+      // with quota left is already explained above; claiming exhaustion here
+      // contradicted the site's remaining count.
+      else if (remainToday === 0) parts.push("今日喜欢次数已用完")
     } else if (done > 0 || already > 0) {
       // Counters unreadable (rules outage): report the honest local count
       // instead of staying silent about likes that did succeed.
@@ -978,10 +1034,11 @@ async function runTasks(site, jar, opts, fetchImpl) {
   // Persist the dedupe memory under BOTH the starting token and the final
   // (possibly rotated) token: the host keeps whichever token survives, and the
   // next run must find these targets regardless of whether rotation was kept.
-  if (newly.length) {
-    markStarred(startToken, newly)
-    if (jar.token !== startToken) markStarred(jar.token, newly)
-  }
+  if (newly.length) markStarred(startToken, newly)
+  // The migration must NOT be gated on this run having new ids: a run with
+  // auto_likes=0 or an exhausted daily quota still rotates the session, and the
+  // whole history has to follow the token the host keeps.
+  if (jar.token !== startToken) markStarred(jar.token, [...new Set([...readStarred(startToken), ...newly])])
 
   return { outcome: "claimed", message: [...new Set(parts)].join("；"), rotated: jar.token !== startToken ? jar.token : "" }
 }
@@ -1025,9 +1082,15 @@ async function readSiteData(token, fetchImpl = fetch) {
         // login/info succeeding proves the session is still valid. A later
         // balance failure (5xx/network/empty envelope) is an outage, not a
         // rejected credential — counting it as one falsely signs the account out.
-        if (!retry || unauthorizedOf(retry)) {
+        // A recheck that never answered (timeout/network/non-JSON) is likewise
+        // inconclusive: only an explicit refusal counts toward signing out.
+        if (retry && unauthorizedOf(retry)) {
           unauthorizedSites++
           failures.push(new Error("站点拒绝了访问令牌"))
+          continue
+        }
+        if (!retry) {
+          failures.push(new Error("登录态复核请求失败"))
           continue
         }
         const again = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
@@ -1083,8 +1146,8 @@ function errorResponse(message) {
 // ── Plugin ─────────────────────────────────────────────────────────────
 async function MsmoliPlusPlugin(input = {}) {
   const client = input?.client
-  const persistRotation = async (getAuth, token) => {
-    if (!client?.auth?.set || !token || !/^ms-[\x21-\x7e]{8,}$/.test(token)) return false
+  const persistRotation = async (getAuth, token, expected, fetchImpl = fetch, signal = null) => {
+    if (!client?.auth?.set || !token || !TOKEN_SHAPE.test(token)) return false
     try {
       // Validate on whichever supported site accepts it (a .ai account's rotated
       // token is not valid on .cn, and vice versa). The validation call can itself
@@ -1093,16 +1156,26 @@ async function MsmoliPlusPlugin(input = {}) {
       let candidate = token
       let rejectedAll = false
       for (let hop = 0; hop < 3; hop++) {
+        // A cancelled call must not keep the account lock while validating:
+        // 3 hops × 2 sites × 10s would outlive the host's 55s abort window.
+        if (signal?.aborted) return false
         const jar = cookieJarFrom(candidate)
         let ok = false
         let definitive = 0
         for (const site of SITES) {
           try {
-            const { response, body } = await requestJson(site, jar, BALANCE_PATH, { fetchImpl: fetch, allowSession: true })
+            const { response, body } = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
             if (response.ok && okEnvelope(body) && isRecord(body.data) && numeric(body.data.available_balance)) { ok = true; break }
             // A definitive answer that is neither OK nor transient rejects the
-            // token; 5xx/429/408 and transport failures are inconclusive.
-            if (!(response.status >= 500 || response.status === 429 || response.status === 408)) definitive++
+            // token; 5xx/429/408 and transport failures are inconclusive. A 403
+            // is CSRF/risk control (runTasks refreshes and retries it), and a
+            // 200 failed envelope that is not an auth refusal is risk/business
+            // noise — neither is a dead credential, and counting them discarded
+            // live rotations the main reader would have kept.
+            const authRefusal = unauthorizedOf({ response, body })
+              || /InvalidAuthentication/i.test(String(body?.Code ?? body?.code ?? ""))
+            const transient = response.status >= 500 || response.status === 429 || response.status === 408 || response.status === 403
+            if (!transient && (response.status !== 200 || okEnvelope(body) || authRefusal)) definitive++
           } catch {
             // Transport failure: inconclusive. The Set-Cookie that produced this
             // candidate came from a signed-in response, so it stays the best
@@ -1110,7 +1183,13 @@ async function MsmoliPlusPlugin(input = {}) {
           }
         }
         if (ok) {
-          if (jar.token && jar.token !== candidate) { candidate = jar.token; continue }
+          if (jar.token && jar.token !== candidate) {
+            // The hop budget is spent: this final value was never confirmed by
+            // any site, so it must not be written back as if it had been.
+            if (hop === 2) return false
+            candidate = jar.token
+            continue
+          }
           break
         }
         // Mirror readSiteData: a token is dead only when EVERY site definitively
@@ -1122,6 +1201,7 @@ async function MsmoliPlusPlugin(input = {}) {
       if (rejectedAll) return false
       const auth = await getAuth()
       if (!auth || auth.type !== "api" || auth.key === candidate) return false
+      if (expected && auth.key !== expected) return false
       await client.auth.set({ ...auth, key: candidate })
       return true
     } catch {
@@ -1165,7 +1245,7 @@ async function MsmoliPlusPlugin(input = {}) {
         const result = await runTasks(site, jar, { input, signal }, fetchImpl)
         // A rotation that landed before a later step failed is still the best
         // evidence of the live session; keep it even on a failed answer.
-        if (jar.token && jar.token !== token) await persistRotation(getAuth, jar.token)
+        if (jar.token && jar.token !== token) await persistRotation(getAuth, jar.token, token, fetchImpl, signal)
         // Only the last site's refusal ends the loop: .cn rejects a .ai
         // account's token, so stopping at the first refusal would kill a
         // working account.
@@ -1179,7 +1259,7 @@ async function MsmoliPlusPlugin(input = {}) {
         const { rotated: _r, signIn: _s, ...answer } = result
         return answer
       } catch (error) {
-        if (jar.token && jar.token !== token) await persistRotation(getAuth, jar.token).catch(() => {})
+        if (jar.token && jar.token !== token) await persistRotation(getAuth, jar.token, token, fetchImpl, signal).catch(() => {})
         failures.push(error)
       }
     }
@@ -1308,17 +1388,19 @@ async function MsmoliPlusPlugin(input = {}) {
         if (!token) return { error: "请登录并填写 ModelScope ms- 访问令牌", signIn: "expired" }
         try {
           const data = await lockAndRefresh(getAuth, token, async (fresh) => {
-            const d = await readSiteData(fresh)
-            if (d.rotated) await persistRotation(getAuth, d.rotated)
-            return d
+            try {
+              const d = await readSiteData(fresh)
+              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh)
+              return d
+            } catch (e) {
+              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh).catch(() => {})
+              throw e
+            }
           })
           const { rotated, ...usage } = data
           if (cardActions) usage.actions = [{ id: "checkin", label: "立即签到+喜欢" }]
           return usage
         } catch (error) {
-          // A rotation can land before a later read fails; persist it so the
-          // next call does not restart from a token the site already replaced.
-          if (error?.rotated) await persistRotation(getAuth, error.rotated).catch(() => {})
           return { error: safeError(error, token), ...(error?.signIn ? { signIn: error.signIn } : {}) }
         }
       },
@@ -1326,15 +1408,25 @@ async function MsmoliPlusPlugin(input = {}) {
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { outcome: "ineligible", message: safeError(error) } }
         if (!token) return { outcome: "ineligible", message: "请先配置 ModelScope ms- 访问令牌" }
-        return lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh))
+        try {
+          return await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh))
+        } catch (error) {
+          // The contract wants an answer object, not a bare rejection (the hop
+          // cap and any unexpected throw both land here).
+          return { outcome: "failed", message: safeError(error, token) }
+        }
       },
       async action(getAuth, _provider, { id } = {}) {
         if (id !== "checkin") return { message: "未知操作" }
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { message: safeError(error) } }
         if (!token) return { message: "请先配置 ModelScope ms- 访问令牌" }
-        const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh))
-        return { message: result.message || result.outcome }
+        try {
+          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh))
+          return { message: result.message || result.outcome }
+        } catch (error) {
+          return { message: safeError(error, token) }
+        }
       },
     },
     provider: {
@@ -1368,9 +1460,16 @@ async function MsmoliPlusPlugin(input = {}) {
           // Persist inside the lock: releasing it before the writeback lets a
           // concurrent status call re-read the old token and falsely report it dead.
           const data = await lockAndRefresh(getAuth, token, async (fresh) => {
-            const d = await readSiteData(fresh, toolFetch(ctx.abort))
-            if (d.rotated) await persistRotation(getAuth, d.rotated)
-            return d
+            try {
+              const d = await readSiteData(fresh, toolFetch(ctx.abort))
+              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh, toolFetch(ctx.abort), ctx.abort)
+              return d
+            } catch (e) {
+              // Same asymmetry fix as usage: a rotation that landed before the
+              // failing step must be persisted inside the lock, not lost.
+              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh, toolFetch(ctx.abort), ctx.abort).catch(() => {})
+              throw e
+            }
           })
           const { rotated: _rotated, ...usage } = data
           return { balance: usage.balance ?? null, plan: usage.plan ?? null, user: usage.user ?? null, windows: usage.windows ?? [] }
@@ -1420,7 +1519,7 @@ export const __test = {
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
   numeric, readRules, readLedger, requestJson,
   readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId, modelPath, likePoolIds,
-  idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData,
+  idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData, mergeSignals,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
   REASONING_MODELS, CONTEXT_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
 }
