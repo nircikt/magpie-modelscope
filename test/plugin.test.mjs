@@ -2021,6 +2021,59 @@ test("the mergeSignals fallback detaches its listeners once the merged abort fir
   } finally { AbortSignal.any = any }
 })
 
+test("a non-streaming Response is rejected before text() buffers it", async () => {
+  let textCalls = 0
+  let cancels = 0
+  const fake = {
+    ok: true,
+    status: 200,
+    headers: { get: () => null, getSetCookie: () => [] },
+    body: { cancel: async () => { cancels++ } },
+    text: async () => { textCalls++; return "x".repeat(2 * 1024 * 1024) },
+  }
+  await assert.rejects(
+    () => R10.requestJson(SITE, R10.cookieJarFrom(R9_TOKEN), "/openapi/v1/magicubes/balance", { fetchImpl: async () => fake }),
+    /不支持的响应流/,
+  )
+  assert.equal(textCalls, 0)
+  assert.equal(cancels, 1)
+})
+
+test("the loader strips a stale Content-Length/Encoding from merged headers", async () => {
+  const plugin = await pluginFactory({})
+  const loader = await plugin.auth.loader(async () => ({ type: "api", key: "ms-" + "r11-header-token" }))
+  const seen = []
+  const orig = globalThis.fetch
+  globalThis.fetch = async (_url, init = {}) => {
+    seen.push(new Headers(init.headers))
+    return r8json({ choices: [] })
+  }
+  try {
+    await loader.fetch(`${API_BASE}/chat/completions`, {
+      method: "POST",
+      headers: { "content-length": "999999", "content-encoding": "gzip", "x-keep": "yes" },
+      body: "{}",
+    })
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].get("content-length"), null)
+    assert.equal(seen[0].get("content-encoding"), null)
+    assert.equal(seen[0].get("x-keep"), "yes")
+  } finally { globalThis.fetch = orig }
+})
+
+test("spent-token evidence accepts refusals and rejects outages", async () => {
+  const A = "ms-" + "r11-evidence-a", B = "ms-" + "r11-evidence-b"
+  const tok = (init) => /m_session_id=([^;]+)/.exec(String(init?.headers?.Cookie || ""))?.[1] || ""
+  const refusal = async (url, init = {}) => tok(init) === A ? r8json({ Code: "10010101003" }, 401) : r8json({ success: true })
+  assert.equal(await R10.confirmSpentToken(A, B, refusal), true)
+  let phase = 0
+  const flaky = async (url, init = {}) => {
+    if (phase++ === 0) throw new Error("network down")
+    return r8json({ success: true })
+  }
+  assert.equal(await R10.confirmSpentToken(A, B, flaky), false)
+})
+
 test("the card action honours the host abort instead of liking in the background", async () => {
   R10.resetCatalogCache()
   const authFile = nodePath.join(STATE_TMP, "plugin-auth-r10-action.json")
@@ -2065,7 +2118,28 @@ test("the task page describes what the plugin actually does and survives null st
   assert.match(html, /typeof parsed==='object'/, "a stored null/array must not crash the page")
 })
 
+test("spent-token evidence is never asserted from missing or identical tokens", async () => {
+  const A = "ms-" + "r11-guard-a"
+  let calls = 0
+  const fetchImpl = async () => { calls++; return json({ success: true }) }
+  assert.equal(await R10.confirmSpentToken("", A, fetchImpl), false)
+  assert.equal(await R10.confirmSpentToken(A, "", fetchImpl), false)
+  assert.equal(await R10.confirmSpentToken(A, A, fetchImpl), false)
+  assert.equal(calls, 0, "no probe is sent when there is nothing to prove")
+  const ctrl = new AbortController()
+  ctrl.abort()
+  assert.equal(await R10.confirmSpentToken(A, "ms-" + "r11-guard-b", fetchImpl, ctrl.signal), false)
+  assert.equal(calls, 0, "an already-cancelled call must not probe the site")
+})
 test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)
 })
+
+
+
+
+
+
+
+

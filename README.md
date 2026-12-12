@@ -64,9 +64,11 @@ node --test test/plugin.test.mjs   # 单元（模拟响应，不发真实请求�
 node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生）
 ```
 
-136 项单元测试 + 36 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+140 项单元测试 + 36 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
 
 ## 变更记录
+
+- **0.3.16**：第十一轮独立视角复核，修复 3 处确证缺陷：① `requestJson` 遇到非标准 WHATWG Response 时原先先 `text()` 缓冲整包才检查 256KB，改为先取消响应体并拒绝，避免无界内存分配。② loader 合并调用方 headers 后未删除陈旧 `Content-Length`/`Content-Encoding`，上游按错长度读体会 400/411/挂起；现在两者删除，自定义 header 保留。③ 跨账号会话固定：注入式 fetch 路径的轮换写回新增旧 token 失效证据检查（至少一站明确拒绝旧 key），并补齐 hop 顶/请求后/`getAuth()` 后/`auth.set()` 前的取消检查，避免取消后仍落库；ambient fetch 路径因重写代理会对两个 token 都回 200，保持原写回规则以免误登出健康账号。新增 4 项回归测试（140 项全绿，36 项自检全绿）。
 
 - **0.3.15**：第十轮收尾（契约面与交付物）：① `tasks.html` 说明原先声称「不会替你点赞、收藏」，与插件实际提供的 `auto_likes` 自动收藏功能矛盾，改为如实描述（用本人令牌触发同一次登录、按选项对真实公开模型收藏、受站点当日上限约束、不邀请不发布不造假）；② 任务页 `localStorage` 存到 `null`/数组时不再抛错白屏；③ `auth.action` 现在把宿主的 `signal` 透传进任务运行，卡片被取消后不再后台继续收藏；④ `auth.checkin` 读凭据失败改为 `failed`（原 `ineligible` 会让宿主以为账号不具备签到资格而不再提供入口）；⑤ 实机脚本 `live-usage.mjs`/`live-checkin.mjs`/`tools/research.py` 仍读改名前的 `msmoli` 账号键，改为优先 `msmoli-plus`；⑥ README 的 `like_models` 默认值说明与真实目标池构造对齐；⑦ 交付自检的令牌卫生扫描新增「运行时形状」一路（按运行时接受的 printable-ASCII 类与 8 位下限扫非测试交付物，正则源文本按元字符排除），补齐原扫描 charset/长度窄于运行时接受面的缺口。新增 3 项回归测试（136 项全绿，36 项自检全绿）。
 
@@ -96,3 +98,5 @@ node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生
 ## License
 
 MIT
+
+

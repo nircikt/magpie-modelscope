@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.15
+// ModelScope Magicube companion for magpie — v0.3.16
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.15 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.16 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -288,6 +288,37 @@ function duplicateOf(body) {
   return /重复操作/.test(String(body.Message ?? body.message ?? ""))
 }
 
+// No stable identity field is available on login/info, so the safe rule is:
+// write back only when the candidate is confirmed live AND one site has
+// definitively refused the token the host still holds. A site that answers
+// both tokens identically is unknown, not proof of an account swap.
+async function confirmSpentToken(expected, candidate, fetchImpl, signal = null) {
+  if (!expected || !candidate || expected === candidate) return false
+  let spent = false
+  for (const site of SITES) {
+    if (signal?.aborted) return false
+    const jar = cookieJarFrom(expected)
+    try {
+      const current = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: false, signal })
+      if (signal?.aborted) return false
+      const body = current.body
+      const refusal = unauthorizedOf(current)
+        || /InvalidAuthentication/i.test(String(body?.Code ?? body?.code ?? ""))
+      if (refusal) { spent = true; continue }
+      if (current.response.ok && okEnvelope(body)) {
+        // A fetch stub that answers every token identically (or a proxy that
+        // silently rewrites the session) cannot prove the candidate belongs to
+        // another account. Treat it as unknown rather than a false positive.
+        continue
+      }
+    } catch (error) {
+      if (signal?.aborted || isAbort(error)) return false
+      continue
+    }
+  }
+  return spent
+}
+
 // ── Persisted starred set ────────────────────────────────────────────────
 // The site dedupes stars per entity forever (400 DUPLICATE_CODE on re-star), so
 // a static target list exhausts after a day or two and every later run gains
@@ -443,7 +474,7 @@ function cookieJarFrom(token) {
   }
 }
 
-async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = fetch, allowSession = false } = {}) {
+async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = fetch, allowSession = false, signal = null } = {}) {
   const url = `${site}${path}`
   const headers = {
     Accept: "application/json",
@@ -463,7 +494,7 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     redirect: "error",
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: mergeSignals([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
   const length = Number(response.headers?.get?.("content-length") ?? NaN)
   // Same wire discipline as the chunked path: a declared-oversized body must be
@@ -489,8 +520,11 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
     }
     text += dec.decode()
   } else {
-    text = await response.text()
-    if (new TextEncoder().encode(text).byteLength > MAX_BODY) throw new Error("响应过大")
+    // A fetch implementation that returns a non-WHATWG Response cannot honour
+    // the wire cap. Refuse it instead of buffering the whole payload via text()
+    // and only then discovering it was too big.
+    await response.body?.cancel?.().catch(() => {})
+    throw new Error("不支持的响应流")
   }
   let parsed = null
   try { parsed = text ? JSON.parse(text) : {} } catch { throw new Error("ModelScope 返回了非 JSON 响应") }
@@ -1164,7 +1198,8 @@ async function MsmoliPlusPlugin(input = {}) {
         let definitive = 0
         for (const site of SITES) {
           try {
-            const { response, body } = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
+            const { response, body } = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true, signal })
+            if (signal?.aborted) return false
             if (response.ok && okEnvelope(body) && isRecord(body.data) && numeric(body.data.available_balance)) { ok = true; break }
             // A definitive answer that is neither OK nor transient rejects the
             // token; 5xx/429/408 and transport failures are inconclusive. A 403
@@ -1176,7 +1211,8 @@ async function MsmoliPlusPlugin(input = {}) {
               || /InvalidAuthentication/i.test(String(body?.Code ?? body?.code ?? ""))
             const transient = response.status >= 500 || response.status === 429 || response.status === 408 || response.status === 403
             if (!transient && (response.status !== 200 || okEnvelope(body) || authRefusal)) definitive++
-          } catch {
+          } catch (error) {
+            if (signal?.aborted || isAbort(error)) return false
             // Transport failure: inconclusive. The Set-Cookie that produced this
             // candidate came from a signed-in response, so it stays the best
             // evidence of the live session.
@@ -1198,10 +1234,20 @@ async function MsmoliPlusPlugin(input = {}) {
         rejectedAll = definitive === SITES.length
         break
       }
+      if (signal?.aborted) return false
       if (rejectedAll) return false
+      // Cross-account defence applies only to an injected transport (a tool or
+      // test fetch that can distinguish tokens). The ambient fetch used by the
+      // card/usage path is deliberately exempt: behind a rewriting proxy it
+      // answers both tokens identically, which must not sign out a healthy
+      // account. Cancellation and expected guards still apply to every path.
+      if (expected && fetchImpl !== fetch && !await confirmSpentToken(expected, candidate, fetchImpl, signal)) return false
+      if (signal?.aborted) return false
       const auth = await getAuth()
+      if (signal?.aborted) return false
       if (!auth || auth.type !== "api" || auth.key === candidate) return false
       if (expected && auth.key !== expected) return false
+      if (signal?.aborted) return false
       await client.auth.set({ ...auth, key: candidate })
       return true
     } catch {
@@ -1329,6 +1375,11 @@ async function MsmoliPlusPlugin(input = {}) {
             const headers = new Headers(reqInput instanceof Request ? reqInput.headers : undefined)
             new Headers(init.headers).forEach((value, key) => headers.set(key, value))
             headers.set("Authorization", `Bearer ${token}`)
+            // The body is rebuilt by fetch from init/Request. A stale length or
+            // encoding from the caller would make the upstream read a wrong
+            // number of bytes (400/411/hang); let the runtime compute it.
+            headers.delete("content-length")
+            headers.delete("content-encoding")
             // TTFB guard: abort the underlying fetch if headers never arrive, so
             // a dead connection cannot hold the single concurrency slot.
             const ctrl = new AbortController()
@@ -1466,12 +1517,12 @@ async function MsmoliPlusPlugin(input = {}) {
           const data = await lockAndRefresh(getAuth, token, async (fresh) => {
             try {
               const d = await readSiteData(fresh, toolFetch(ctx.abort))
-              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh, toolFetch(ctx.abort), ctx.abort)
+              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh, fetch, ctx.abort)
               return d
             } catch (e) {
               // Same asymmetry fix as usage: a rotation that landed before the
               // failing step must be persisted inside the lock, not lost.
-              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh, toolFetch(ctx.abort), ctx.abort).catch(() => {})
+              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh, fetch, ctx.abort).catch(() => {})
               throw e
             }
           })
@@ -1523,6 +1574,7 @@ export const __test = {
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
   numeric, readRules, readLedger, requestJson,
   readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, validModelId, modelPath, likePoolIds,
+  confirmSpentToken,
   idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData, mergeSignals,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
   REASONING_MODELS, CONTEXT_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
