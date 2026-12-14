@@ -12,7 +12,7 @@ ModelScope 魔搭魔粒增强插件（Magpie）：模型调用 + 魔粒用量面
 | 🧠 **模型调用** | 官方 OpenAI 兼容 API `https://api-inference.model%73cope.cn/v1`；目录实时读取 `/v1/models`，失败时保留兜底模型 |
 | 🔄 **会话轮换自愈** | ModelScope 会用 `Set-Cookie` 轮换 `m_session_id`（实测：旧令牌立即 401）。插件维护 cookie jar，并把轮换后的令牌回写到账号，宿主重启后仍可用 |
 | 🪪 **任务清单页** | `tasks.html`：官方奖励条件清单，可本地勾选（浏览器 localStorage），用于跟踪需人工完成的长期任务 |
-| 🖱️ **设置页点击按钮** | provider 槽面板（`magpie.panels`，`ui/panel.html`）：设置对话框里「自动签到」「立即喜欢10次」两个真点击按钮；点击后 iframe 进入回环服务页执行并回显状态与结果，不再是开关 |
+| 🖱️ **设置页点击按钮** | provider 槽面板（`magpie.panels`，`ui/panel.html`）：设置对话框里只放一个真点击按钮「立即喜欢10次」；点击后 iframe 进入回环服务页执行并回显状态与结果，不再是开关。**每日签到不重复做**：请用设置对话框「高级」里宿主自带的「立即签到」 |
 
 插件不模拟发布 AIGC 作品、邀请新用户等需要真实内容的行为；这些规则无法也不应伪造，见下方「边界」。
 
@@ -25,15 +25,16 @@ magpie plugin login msmoli-plus api
 
 在提示中粘贴 ModelScope Access Token（<https://www.model%73cope.cn/my/myaccesstoken>），然后启用 `msmoli-plus` provider，并把插件签到开关打开。
 
-### 设置页按钮（Providers → msmoli-plus → 签到与喜欢面板）
+### 设置页按钮（Providers → msmoli-plus → 立即喜欢面板）
 
 插件不再声明任何选项开关（`auth.options` 为空）。设置对话框里的动作是**真点击按钮**，来自 provider 槽面板：
 
 | 按钮 | 行为 |
 |---|---|
-| **自动签到** | 只触达每日登录奖励（`login/info`），不点喜欢 |
-| **立即喜欢10次** | 一次做完当日全部���欢（目标 10 次，站点 `today_remain` 封顶），顺带触达每日登录 |
+| **立即喜欢10次** | 一次做完当日全部喜欢（目标 10 次，站点 `today_remain` 封顶），顺带触达每日登录 |
 | 刷新状态 | 读取最近一次执行结果 |
+
+**每日签到**请用设置对话框「高级」里宿主自带的「签到 ModelScope 魔粒 · 每日自动签到 / 立即签到」；面板不再重复提供签到按钮（0.4.1 起），`checkin` 动作在回环服务里直接 400 拒绝。
 
 实现：`package.json` 的 `magpie.panels[{slot:"provider", file:"./ui/panel.html"}]` 把外壳嵌进设置对话框；外壳按钮点击后把 iframe 导航到插件自��的回环服务 `http://localhost:3510/`（仅绑 127.0.0.1），服务页拥有真按钮、实时状态与结果；写入需每次启动随机 nonce（`x-panel-nonce`），同一时刻只允许一次任务（并发返回 409），90s 自带超时。结果同时落盘 `~/.config/magpie/modelscope-like-button.json`。每日定时签到/喜欢保持内置默认（5 次/日、自动目标池），不受面板影响。
 
@@ -78,6 +79,7 @@ node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生
 
 ## 变更记录
 
+- **0.4.1**：按用户反馈去掉重复入口——宿主「高级」区已有「签到 ModelScope 魔粒 · 每日自动签到 / 立即签到」，面板里删掉「自动签到」按钮与 `panelRun("checkin")` 分支，只保留「立即喜欢10次」；回环服务的 `checkin` 动作直接 400 拒绝。外壳/标题/文档同步改为「立即喜欢」；面板测试改为断言「只有喜欢按钮、签到由宿主负责」。196 项测试全绿，46 项自检全绿。
 - **0.4.0**：按用户要求重做设置页交互——**删掉「自动喜欢」「喜欢目标模型」两个开关**（`auth.options` 现为空，每日自动化保持内置默认），**喜欢按钮不再是开关**：改用 magpie 的 provider 槽面板（`magpie.panels`，omniai/keyruo 同款契约）在设置对话框里放**真点击按钮**「自动签到」「立即喜欢10次」。外壳 `ui/panel.html`+`panel.js` 只负责入口与高度自适应（`_magpie/bridge.js`、size postMessage、localhost 导航）；真按钮与状态在插件回环服务页（`src/panel-server.mjs`，仅 127.0.0.1:3510，每次启动随机 nonce 校验写入、单飞 409、90s 超时、CSP/no-store）。执行走与卡片/每日签到同一条 `checkinCore`：签到=0 次喜欢，喜欢=10 次扫完站点剩余。结果落盘 `modelscope-like-button.json`。移除 0.3.30–0.3.32 的 `like_now` 开关与上升沿触发代码。新增 6 项面板回归（真 HTTP：页面双按钮+nonce、无 nonce 403/未知动作 400、一次点击扫完剩余、签到不花喜欢、并发 409、仅宿主目录才绑端口），自检改 6 项面板断言。196 项测试全绿，46 项自检全绿。
 
 - **0.3.32**：设置页按钮的触发不再只依赖 `config()`——实测宿主保存插件选项时并不调用 `config()`，因此 `auth.usage` 每次刷新也检测 `like_now` 的上升沿：保存后最迟在下一次用量刷新（或打开用量卡片）时执行按压，`config()` 若被调用则立即执行。交付自检改为隔离状态目录（`MODELSCOPE_STATE_DIR`/`MODELSCOPE_AUTH_FILE` 指向临时目录），不再读写用户真实的已收藏记忆与登录存储——原先自检第二遍会因目标已被标记收藏而误报。195 项测试全绿，41 项自检全绿（连跑两遍一致）。

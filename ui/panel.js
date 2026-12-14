@@ -21,15 +21,13 @@
     await magpie.ready
     // GUI provider IDs are namespaced by the host; auth storage uses msmoli-plus.
     const id = String(magpie.context?.provider?.id || "")
-    if (!id.startsWith("msmoli")) throw new Error("请在 ModelScope 魔粒 设置中打开签��与喜欢入口")
+    if (!id.startsWith("msmoli")) throw new Error("请在 ModelScope 魔粒 设置中打开喜欢入口")
     const base = "http://localhost:3510/"
     const go = (action) => {
-      for (const bid of ["entry-checkin", "entry-likes"]) document.getElementById(bid).disabled = true
+      document.getElementById("entry-likes").disabled = true
       post(620)
       location.replace(base + "?run=" + action)
     }
-    document.getElementById("entry-checkin").disabled = false
-    document.getElementById("entry-checkin").onclick = () => go("checkin")
     document.getElementById("entry-likes").disabled = false
     document.getElementById("entry-likes").onclick = () => go("likes")
     fit()

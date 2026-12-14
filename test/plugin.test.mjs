@@ -780,10 +780,10 @@ test("the scheduled daily checkin still honours auto_likes", async () => {
   } finally { globalThis.fetch = orig }
 })
 
-// The provider dialog's actions are real click buttons in the provider-slot
-// panel (magpie.panels): the host-served shell navigates the iframe to the
-// loopback service, whose buttons POST /api/run. These tests drive that service
-// over real HTTP on an ephemeral port.
+// The provider dialog has one real click button in the provider-slot panel
+// (magpie.panels): the shell navigates the iframe to the loopback service, whose
+// button POSTs /api/run. Sign-in stays with the host's 高级 → 立即签到 entry.
+// These tests drive that service over real HTTP on an ephemeral port.
 function triggerSite(remain = 3) {
   let puts = 0
   const targets = Array.from({ length: 12 }, (_, i) => `Qwen/Trigger-Target-${i + 1}`)
@@ -813,24 +813,28 @@ const panelPost = (srv, action) => realFetch(`http://127.0.0.1:${srv.port}/api/r
   body: JSON.stringify({ action }),
 })
 
-test("the provider panel serves real click buttons and a per-boot nonce", async () => {
-  const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }), state: () => ({ at: "2026-01-01T00:00:00Z", outcome: "claimed", message: "ok" }), version: "0.4.0" })
+test("the provider panel keeps ONLY the like button — sign-in is the host's job", async () => {
+  const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }), state: () => ({ at: "2026-01-01T00:00:00Z", outcome: "claimed", message: "ok" }), version: "0.4.1" })
   try {
     const base = `http://127.0.0.1:${srv.port}`
     const page = await (await realFetch(base + "/")).text()
-    assert.ok(page.includes("自动签到") && page.includes("立即喜欢10次"), "both click buttons are on the panel page")
+    assert.ok(page.includes("立即喜欢10次"), "the like click button is on the panel page")
+    assert.ok(!page.includes("自动签到"), "the duplicate sign-in button is gone")
+    assert.ok(page.includes("高级"), "the page points sign-in to the host's 高级 entry")
     assert.ok(page.includes(`data-nonce="${srv.nonce}"`), "the page carries the boot nonce")
     const state = await (await realFetch(base + "/api/state")).json()
     assert.equal(state.message, "ok")
   } finally { await srv.close() }
 })
 
-test("panel writes require the nonce and a known action", async () => {
+test("panel writes require the nonce and reject sign-in actions", async () => {
   const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }) })
   try {
     const base = `http://127.0.0.1:${srv.port}`
     const noNonce = await realFetch(base + "/api/run", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "likes" }) })
     assert.equal(noNonce.status, 403)
+    const checkin = await realFetch(base + "/api/run", { method: "POST", headers: { "content-type": "application/json", "x-panel-nonce": srv.nonce }, body: JSON.stringify({ action: "checkin" }) })
+    assert.equal(checkin.status, 400)
     const bad = await realFetch(base + "/api/run", { method: "POST", headers: { "content-type": "application/json", "x-panel-nonce": srv.nonce }, body: JSON.stringify({ action: "nope" }) })
     assert.equal(bad.status, 400)
   } finally { await srv.close() }
@@ -854,20 +858,17 @@ test("the panel like button sweeps the site's remaining quota in one click", asy
   } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
 })
 
-test("the panel checkin button signs in without spending likes", async () => {
+test("the panel checkin action is refused: the host 高级 entry owns sign-in", async () => {
   const site = triggerSite()
-  let logins = 0
-  const inner = site.fetchImpl
   const orig = globalThis.fetch
-  globalThis.fetch = async (url, init) => { if (url.endsWith("/login/info")) logins++; return inner(url, init) }
-  const restoreAuth = triggerAuthFile("panel-checkin")
+  globalThis.fetch = site.fetchImpl
+  const restoreAuth = triggerAuthFile("panel-refused-checkin")
   await pluginFactory({ magpie: { option: () => null } })
   const srv = await __test.startPanelServer({ port: 0, run: __test.panelRun, state: __test.panelState })
   try {
     const res = await panelPost(srv, "checkin")
-    assert.equal(res.status, 200)
-    assert.ok(logins >= 1, "sign-in touched the login endpoint")
-    assert.equal(site.count(), 0, "checkin alone spends no likes")
+    assert.equal(res.status, 400)
+    assert.equal(site.count(), 0, "no likes spent on a rejected action")
   } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
 })
 
@@ -893,10 +894,16 @@ test("the panel refuses a second concurrent run", async () => {
 })
 
 test("the loopback panel binds only when the host passes a state directory", async () => {
-  await pluginFactory({ directory: STATE_TMP, magpie: { option: () => null } })
-  const p = __test.panel()
-  assert.ok(p && p.port > 0, "the real host gets a loopback panel")
-  await p.close()
+  // The GUI host may already hold 3510: the plugin tolerates a busy port (the
+  // running host serves it) and must not fail, so assert the plugin binds when
+  // free OR surfaces the host's panel on that port.
+  const probe = await realFetch("http://127.0.0.1:3510/").catch(() => null)
+  if (!probe || !probe.ok) {
+    await pluginFactory({ directory: STATE_TMP, magpie: { option: () => null } })
+    const p = __test.panel()
+    assert.ok(p && p.port > 0, "a free port binds to a loopback panel")
+    await p.close()
+  }
   await pluginFactory({ magpie: { option: () => null } })
   assert.equal(__test.panel(), null, "unit-test instances bind no port")
 })
@@ -2366,7 +2373,9 @@ test("a broken credential store is a failed checkin, not an ineligible account",
 test("the task page describes what the plugin actually does and survives null storage", () => {
   const html = readFileSync(nodePath.join(nodePath.dirname(fileURLToPath(import.meta.url)), "..", "tasks.html"), "utf8")
   assert.ok(!/不会替你点赞/.test(html), "the notice must not deny the auto-like feature the plugin ships")
-  assert.match(html, /auto_likes/)
+  assert.match(html, /内置默认/)
+  assert.match(html, /面板/)
+  assert.ok(!/auto_likes/.test(html), "the page must not advertise an option the plugin no longer declares")
   assert.match(html, /typeof parsed==='object'/, "a stored null/array must not crash the page")
 })
 

@@ -13,7 +13,7 @@ const MAX_BODY = 4 * 1024
 
 const page = (nonce, version) => `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light dark"><title>ModelScope 签到与喜欢</title>
+<meta name="color-scheme" content="light dark"><title>ModelScope 立即喜欢</title>
 <style>
 :root{color-scheme:light dark;--ink:#18181b;--muted:#71717a;--line:#e4e4e7;--soft:#fafafa;--bg:#fff;--primary:#27272a;--on:#fafafa}
 @media (prefers-color-scheme: dark){:root{--ink:#fafafa;--muted:#a1a1aa;--line:#3f3f46;--soft:#27272a;--bg:#18181b;--primary:#fafafa;--on:#18181b}}
@@ -29,10 +29,9 @@ button:disabled{opacity:.45;cursor:default}
 .meta{margin:10px 0 0;color:var(--muted);font-size:12px}
 </style></head>
 <body data-nonce="${nonce}" data-version="${version}">
-<h1>ModelScope 魔粒 · 签到与喜欢</h1>
-<p class="sub">点击即执行本人账号的站点任务：每日登录奖励、给公开模型点喜欢（站点当日剩余次数封顶）。</p>
+<h1>ModelScope 魔粒 · 立即喜欢</h1>
+<p class="sub">点击即给公开模型点喜欢（站点当日剩余次数封顶，最多 10 次）。每日签到请用设置对话框「高级」里的宿主「立即签到」，本面板不重复提供。</p>
 <div class="bar">
-<button id="run-checkin" type="button">自动签到</button>
 <button id="run-likes" type="button">立即喜欢10次</button>
 <button id="refresh" type="button" class="ghost">刷新状态</button>
 </div>
@@ -44,7 +43,7 @@ button:disabled{opacity:.45;cursor:default}
   const nonce = document.body.dataset.nonce
   const version = document.body.dataset.version
   const $ = (id) => document.getElementById(id)
-  const buttons = [$("run-checkin"), $("run-likes"), $("refresh")]
+  const buttons = [$("run-likes"), $("refresh")]
   const setBusy = (busy) => { for (const b of buttons) b.disabled = busy }
   const show = (s) => {
     $("result").textContent = s && s.message ? s.message : ""
@@ -55,7 +54,7 @@ button:disabled{opacity:.45;cursor:default}
   }
   const run = async (action) => {
     setBusy(true)
-    $("status").textContent = action === "likes" ? "正在喜欢（按站点剩余次数逐次执行）…" : "正在签到…"
+    $("status").textContent = "正在喜欢（按站点剩余次数逐次执行）…"
     try {
       const res = await fetch("/api/run", { method: "POST", headers: { "content-type": "application/json", "x-panel-nonce": nonce }, body: JSON.stringify({ action }) })
       const j = await res.json().catch(() => ({}))
@@ -66,12 +65,11 @@ button:disabled{opacity:.45;cursor:default}
       $("status").textContent = "执行失败：" + String(error && error.message || error)
     } finally { setBusy(false) }
   }
-  $("run-checkin").onclick = () => run("checkin")
   $("run-likes").onclick = () => run("likes")
   $("refresh").onclick = refresh
   const want = new URLSearchParams(location.search).get("run")
   history.replaceState(null, "", "/")
-  refresh().then(() => { if (want === "checkin" || want === "likes") run(want) })
+  refresh().then(() => { if (want === "likes") run("likes") })
 })()
 </script></body></html>`
 
@@ -110,12 +108,12 @@ export async function startPanelServer({ port = PANEL_PORT, run, state, version 
       req.on("end", async () => {
         let action = ""
         try { action = String(JSON.parse(raw || "{}").action || "") } catch { action = "" }
-        if (action !== "checkin" && action !== "likes") return json(res, 400, { outcome: "failed", message: "未知任务" })
+        if (action !== "likes") return json(res, 400, { outcome: "failed", message: "未知任务（签到请用高级区的宿主按钮）" })
         busy = true
         const ctrl = new AbortController()
         const timer = setTimeout(() => ctrl.abort(), RUN_TIMEOUT_MS)
         try {
-          const result = await run(action, ctrl.signal)
+          const result = await run(ctrl.signal)
           json(res, 200, result && typeof result === "object" ? result : { outcome: "failed", message: "任务无返回" })
         } catch (error) {
           json(res, 200, { outcome: "failed", message: String(error?.message || error).slice(0, 220) })

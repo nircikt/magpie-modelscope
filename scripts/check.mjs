@@ -88,12 +88,12 @@ const manifest0 = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8
 ok("provider-slot panel declared", (manifest0.magpie?.panels ?? []).some((p) => p.slot === "provider" && p.file === "./ui/panel.html"))
 const shellHtml = readFileSync(path.join(root, "ui/panel.html"), "utf8")
 ok("shell loads the host bridge and external logic", shellHtml.includes("_magpie/bridge.js") && shellHtml.includes("panel.js"))
-ok("shell carries both click buttons", shellHtml.includes("自动签到") && shellHtml.includes("立即喜欢10次"))
+ok("shell carries only the like button — sign-in is the host's 高级 entry", shellHtml.includes("立即喜欢10次") && !shellHtml.includes("自动签到"))
 const shellJs = readFileSync(path.join(root, "ui/panel.js"), "utf8")
 ok("shell clicks navigate to the loopback service", shellJs.includes("localhost:3510") && shellJs.includes("?run="))
 const svcSrc = readFileSync(path.join(root, "src/panel-server.mjs"), "utf8")
 ok("panel service binds loopback only", svcSrc.includes('"127.0.0.1"'))
-ok("panel writes require the per-boot nonce", svcSrc.includes("x-panel-nonce"))
+ok("loopback service exposes only the like action", svcSrc.includes('action !== "likes"') && !svcSrc.includes('action === "checkin"'))
 // One press of the card button must sweep the day's quota, not one like per
 // press. The mock site caps remaining at 3, so a correct sweep fires 3 PUTs
 // even though auto_likes is 1.

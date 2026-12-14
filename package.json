@@ -1,6 +1,6 @@
 {
   "name": "modelscope",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "ModelScope Magicube usage dashboard, human-driven rewards checklist, and OpenAI-compatible model provider for Magpie",
   "type": "module",
   "main": "./index.mjs",
@@ -37,7 +37,7 @@
       {
         "slot": "provider",
         "file": "./ui/panel.html",
-        "title": "签到与喜欢"
+        "title": "立即喜欢"
       }
     ]
   },

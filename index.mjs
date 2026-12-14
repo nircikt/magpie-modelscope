@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.4.0
+// ModelScope Magicube companion for magpie — v0.4.1
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -12,7 +12,7 @@ import path from "node:path"
 import { startPanelServer, PANEL_PORT } from "./src/panel-server.mjs"
 
 const PROVIDER_ID = "msmoli-plus"
-const VERSION = "0.4.0"
+const VERSION = "0.4.1"
 const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
@@ -1610,13 +1610,14 @@ async function MsmoliPlusPlugin(input = {}) {
     }
   }
 
-  // ── Provider-slot panel: real click buttons in the settings dialog ──────
+  // ── Provider-slot panel: one real click button in the settings dialog ───
   // magpie.panels (slot "provider") embeds ui/panel.html in the provider dialog.
-  // The host bridge has no RPC into plugin code, so the shell's buttons navigate
-  // the iframe to this loopback service, whose 自动签到 / 立即喜欢10次 buttons call
-  // panelRun below — the same checkinCore the card button and daily checkin use.
+  // The host bridge has no RPC into plugin code, so the shell's button navigates
+  // the iframe to this loopback service, whose 立即喜欢10次 button calls panelRun
+  // below — the same checkinCore the card button and daily checkin use. Daily
+  // sign-in is left to the host's 高级 → 立即签到 entry (no duplicate here).
   let lastPanelState = { at: "", outcome: "", message: "" }
-  const panelRun = async (action, signal) => {
+  const panelRun = async (signal) => {
     const token = readStoredToken()
     if (!token) {
       lastPanelState = { at: new Date().toISOString(), outcome: "failed", message: "请先配置 ModelScope ms- 访问令牌" }
@@ -1624,7 +1625,7 @@ async function MsmoliPlusPlugin(input = {}) {
       return lastPanelState
     }
     const configured = Math.max(0, Math.floor(Number(optionOf(input, "auto_likes", 5)) || 0))
-    const likes = action === "likes" ? Math.max(CARD_LIKE_TARGET, configured) : 0
+    const likes = Math.max(CARD_LIKE_TARGET, configured)
     let result
     try {
       result = await checkinCore(async () => ({ type: "api", key: token }), token, fetch, signal ?? null, likes)
