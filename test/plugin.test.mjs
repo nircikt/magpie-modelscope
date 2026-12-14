@@ -827,6 +827,8 @@ test("the settings-page like button fires one sweep on the off-to-on edge", asyn
     live.config({ provider: {} })
     await __test.flushLikeTrigger()
     assert.equal(site.count(), 6, "off then on is a fresh press")
+    const note = JSON.parse(readFileSync(__test.likeButtonFile(), "utf8"))
+    assert.ok(note.at && typeof note.message === "string" && note.message.length > 0, "the press leaves an inspectable result note")
   } finally { globalThis.fetch = orig; restoreAuth() }
 })
 

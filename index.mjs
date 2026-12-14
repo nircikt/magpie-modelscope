@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.30
+// ModelScope Magicube companion for magpie — v0.3.31
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.30 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.31 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -383,6 +383,22 @@ async function confirmSpentToken(expected, candidate, fetchImpl, signal = null) 
 // targets from the live catalog instead. Keyed by a token hash — never the token.
 const stateDir = () => String(process.env.MODELSCOPE_STATE_DIR ?? "").trim() || path.join(homedir(), ".config", "magpie")
 const starredFile = () => path.join(stateDir(), "modelscope-starred.json")
+// Last settings-page button press, so the outcome is inspectable even though
+// the settings dialog itself has nowhere to draw it.
+const likeButtonFile = () => path.join(stateDir(), "modelscope-like-button.json")
+function recordLikeButton(result) {
+  try {
+    mkdirSync(stateDir(), { recursive: true })
+    const file = likeButtonFile()
+    const tmp = `${file}.tmp`
+    writeFileSync(tmp, JSON.stringify({
+      at: new Date().toISOString(),
+      outcome: String(result?.outcome ?? ""),
+      message: String(result?.message ?? "").slice(0, 220),
+    }, null, 2), "utf8")
+    renameSync(tmp, file)
+  } catch { /* the result note is best-effort; the press itself already ran */ }
+}
 const stateKey = (token) => createHash("sha256").update(String(token)).digest("hex").slice(0, 16)
 
 function readStarred(token) {
@@ -1615,27 +1631,22 @@ async function MsmoliPlusPlugin(input = {}) {
     return optionOf(input, "like_now", false) === true
   }
   const runLikeTrigger = async () => {
+    const finish = (result) => {
+      say(`喜欢按钮：${result.message || result.outcome}`)
+      recordLikeButton(result)
+      return result
+    }
     const configured = Math.max(0, Math.floor(Number(optionOf(input, "auto_likes", 5)) || 0))
-    if (configured === 0) {
-      say("喜欢按钮：auto_likes=0，按关闭处理")
-      return { outcome: "skipped", message: "自动喜欢已关闭（auto_likes=0）" }
-    }
+    if (configured === 0) return finish({ outcome: "skipped", message: "自动喜欢已关闭（auto_likes=0）" })
     const token = readStoredToken()
-    if (!token) {
-      say("喜欢按钮：未登录，先配置 ms- 令牌")
-      return { outcome: "failed", message: "请先配置 ModelScope ms- 访问令牌" }
-    }
+    if (!token) return finish({ outcome: "failed", message: "请先配置 ModelScope ms- 访问令牌" })
     const likes = Math.max(CARD_LIKE_TARGET, configured)
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), LIKE_TRIGGER_TIMEOUT_MS)
     try {
-      const result = await checkinCore(async () => ({ type: "api", key: token }), token, fetch, ctrl.signal, likes)
-      say(`喜欢按钮：${result.message || result.outcome}`)
-      return result
+      return finish(await checkinCore(async () => ({ type: "api", key: token }), token, fetch, ctrl.signal, likes))
     } catch (error) {
-      const message = safeError(error, token)
-      say(`喜欢按钮失败：${message}`)
-      return { outcome: "failed", message }
+      return finish({ outcome: "failed", message: safeError(error, token) })
     } finally { clearTimeout(timer) }
   }
   const noteLikeTrigger = (cfg) => {
@@ -1929,6 +1940,6 @@ export const __test = {
   confirmSpentToken,
   idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData, mergeSignals,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
-  REASONING_MODELS, CONTEXT_MAP, RATE_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
+  REASONING_MODELS, CONTEXT_MAP, RATE_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, likeButtonFile, TTFB_MS, SSE_IDLE_MS,
 }
 export default MsmoliPlusPlugin
