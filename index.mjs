@@ -33,6 +33,9 @@ const RATE_PATH = "/api/v1/inference/rate-limit"
 const STARS_PATH = "/api/v1/models/{model}/stars"
 // Measured 2026-12-06: the site's business code for "not signed in".
 const NOT_SIGNED_IN_CODE = "10010101003"
+// The upstream also refuses a token inside a 200 envelope with this auth code.
+// Defined once and read by unauthorizedOf so every credential guard agrees.
+const INVALID_AUTH_CODE = /InvalidAuthentication/i
 // Measured 2026-12-11: starring an already-starred model returns this code with
 // "重复操作，请稍后重试。" — it is a permanent per-entity dedupe, not a throttle.
 const DUPLICATE_CODE = "10010901002"
@@ -204,7 +207,11 @@ function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
     if (dead) return
     dead = true
     try { onIdle() } catch {}
-    reader.cancel(new Error("响应空闲超时")).catch(() => {})
+    // This runs from a timer callback, so a synchronous throw here would be an
+    // uncaught exception that takes the plugin host down — the same failure
+    // class as an escaping transport rejection. Guard both the call and its
+    // promise.
+    try { reader.cancel(new Error("响应空闲超时"))?.catch?.(() => {}) } catch {}
     try { ctrl?.error(new Error("响应空闲超时")) } catch {}
   }
   const arm = () => { clearTimeout(timer); timer = setTimeout(fire, idleMs) }
@@ -339,7 +346,6 @@ async function confirmSpentToken(expected, candidate, fetchImpl, signal = null) 
       if (signal?.aborted) return false
       const body = current.body
       const refusal = unauthorizedOf(current)
-        || /InvalidAuthentication/i.test(String(body?.Code ?? body?.code ?? ""))
       if (refusal) { refusals++; continue }
       if (current.response.ok && okEnvelope(body)) {
         // A fetch stub that answers every token identically (or a proxy that
@@ -769,6 +775,7 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
   let earned = 0
   let spent = 0
   let earliest = ""
+  let earliestLabel = ""
   for (const row of ledgerBody.data.records) {
     if (!isRecord(row)) continue
     if (datePart(row.gmt_created) === day) {
@@ -777,14 +784,15 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
     }
     if (row.type === "EARN" && typeof row.expire_at === "string") {
       const expires = parseBeijingTime(row.expire_at)
-      if (expires && Date.parse(expires) > now && (!earliest || expires < earliest)) earliest = expires
+      if (expires && Date.parse(expires) > now && (!earliest || expires < earliest)) {
+        earliest = expires
+        earliestLabel = row.expire_at
+      }
     }
   }
   const available = money(Math.max(0, Number(balanceBody.data.available_balance)))
   earned = money(Math.max(0, earned))
   spent = money(Math.max(0, spent))
-  const denominator = earned > 0 && (spent <= earned || available === 0) ? earned : spent + available
-  const used = Math.min(100, denominator > 0 ? Math.round((spent / denominator) * 10_000) / 100 : (available === 0 ? 100 : 0))
   const rateData = rateBody?.Data ?? rateBody?.data ?? {}
   const calls = numeric(rateData?.currentUsagePerDay) ? Number(rateData.currentUsagePerDay) : null
   const rules = ruleMapOf(rulesBody)
@@ -799,22 +807,23 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
     ...(calls === null ? [] : [`今日 API 调用 ${calls} 次`]),
     ...(remainLike === null ? [] : [`今日还可喜欢 ${remainLike} 次`]),
     ...(remainDaily === null ? [] : [`今日登录奖励 ${remainDaily === 0 ? "已领" : "未领"}`]),
+    // A single grant's expiry, stated as such. It is NOT a pool reset.
+    ...(earliest ? [`最近一笔魔粒 ${earliestLabel} 到期`] : []),
     ...(partial ? ["流水只读到最近部分记录"] : []),
   ]
   return {
     plan: "ModelScope 魔粒账户",
     balance: `${available} 魔粒可用`,
+    // No used/amount/limit/resetsAt/span here. The site reports a balance and a
+    // ledger, never an allowance ceiling and never a period boundary. Deriving
+    // a denominator from today's earnings (or spent+available) invented a quota
+    // the vendor never declared, and a single grant's expire_at is not a reset:
+    // the host would render it as one and let used>=98 evict an account that
+    // still has plenty of balance. Real figures travel in balance/display.
     windows: [{
       name: "魔粒",
-      used,
-      amount: spent,
-      // Same denominator the percentage used, so a host recomputing
-      // amount/limit never disagrees with `used` (overspend with balance left).
-      limit: denominator,
       unit: "魔粒",
       display: notes.join(" · "),
-      ...(earliest ? { resetsAt: earliest } : {}),
-      span: 86400,
     }],
   }
 }
@@ -884,6 +893,11 @@ function unauthorizedOf(got) {
   if (!isRecord(body)) return false
   const code = String(body.Code ?? body.code ?? "")
   if (code === NOT_SIGNED_IN_CODE) return true
+  // One predicate for all three credential guards. The two rotation guards
+  // used to carry their own copy of this auth-code test while this reader did
+  // not, so the same 200 envelope was "余额接口返回失败" here and "token dead"
+  // there: the refused account never signed out and a live rotation was dropped.
+  if (INVALID_AUTH_CODE.test(code)) return true
   const message = String(body.Message ?? body.message ?? "")
   return /user not logged in/i.test(message)
 }
@@ -906,9 +920,11 @@ function listOf(value, fallback) {
 
 const earnedOf = (rule) => {
   if (!rule) return null
-  if (numeric(rule.today_earned_amount)) return Number(rule.today_earned_amount)
-  if (numeric(rule.today_used) && numeric(rule.amount)) return Number(rule.today_used) * Number(rule.amount)
-  return null
+  // ONLY the figure the site actually reported. `today_used × amount` is a
+  // synthesis, and reporting it as "今日登录奖励到账 N 魔粒" states a grant the
+  // site never confirmed — the like path already refuses the same shortcut and
+  // reports an estimate instead. Missing means unknown, not a guess.
+  return numeric(rule.today_earned_amount) ? Number(rule.today_earned_amount) : null
 }
 
 async function readRules(site, jar, fetchImpl, signal) {
@@ -1109,8 +1125,23 @@ async function runTasks(site, jar, opts, fetchImpl) {
   const after = opts.signal?.aborted ? null : ((await readRules(site, jar, fetchImpl, opts.signal).catch(() => null)) || null)
   // ③ Report only what the site's counters show, against the pre-login baseline.
   const dailyKeys = ["daily_active", "aliyun_bindlogin"]
-  const dailyBefore = baseline ? dailyKeys.reduce((sum, key) => sum + (earnedOf(baseline.get(key)) ?? 0), 0) : null
-  const dailyAfter = after ? dailyKeys.reduce((sum, key) => sum + (earnedOf(after.get(key)) ?? 0), 0) : null
+  // An absent rule contributes nothing; a present rule whose earned figure the
+  // site did not report makes the whole total unknown. Coalescing that null to 0
+  // (the old `?? 0`) turned "the site never said" into "already credited".
+  const sumEarned = (map) => {
+    if (!map) return null
+    let total = 0
+    for (const key of dailyKeys) {
+      const rule = map.get(key)
+      if (!rule) continue
+      const value = earnedOf(rule)
+      if (value === null) return null
+      total += value
+    }
+    return total
+  }
+  const dailyBefore = sumEarned(baseline)
+  const dailyAfter = sumEarned(after)
   const likeAfter = after?.get("interaction_like")
   const likeBeforeUsed = before.get("interaction_like")
   const likeUsed = (rule) => (rule && numeric(rule.today_used) ? Number(rule.today_used) : null)
@@ -1299,7 +1330,6 @@ async function MsmoliPlusPlugin(input = {}) {
             // noise — neither is a dead credential, and counting them discarded
             // live rotations the main reader would have kept.
             const authRefusal = unauthorizedOf({ response, body })
-              || /InvalidAuthentication/i.test(String(body?.Code ?? body?.code ?? ""))
             const transient = response.status >= 500 || response.status === 429 || response.status === 408 || response.status === 403
             // Only an actual refusal rejects the token. Success statuses
             // (including an empty 204), shape surprises (400/404) and business
@@ -1486,14 +1516,25 @@ async function MsmoliPlusPlugin(input = {}) {
               return Response.json({ error: { message: safeError(error), type: "api_error" } }, { status: 503 })
             }
             if (!token) return errorResponse("ModelScope Access Token 缺失或格式无效")
-            const headers = new Headers(reqInput instanceof Request ? reqInput.headers : undefined)
-            new Headers(init.headers).forEach((value, key) => headers.set(key, value))
-            headers.set("Authorization", `Bearer ${token}`)
-            // The body is rebuilt by fetch from init/Request. A stale length or
-            // encoding from the caller would make the upstream read a wrong
-            // number of bytes (400/411/hang); let the runtime compute it.
-            headers.delete("content-length")
-            headers.delete("content-encoding")
+            // Header construction happens BEFORE the transport try below, and
+            // `new Headers`/`set` throw a TypeError on a malformed name or value
+            // (a caller passing "x-probe: bad\nvalue"). Uncaught, that rejects
+            // loader.fetch and takes the host down — the same failure class as
+            // an escaping transport rejection, so it must leave as a Response.
+            // 400 is right: the request itself is unusable, not the upstream.
+            let headers
+            try {
+              headers = new Headers(reqInput instanceof Request ? reqInput.headers : undefined)
+              new Headers(init.headers).forEach((value, key) => headers.set(key, value))
+              headers.set("Authorization", `Bearer ${token}`)
+              // The body is rebuilt by fetch from init/Request. A stale length or
+              // encoding from the caller would make the upstream read a wrong
+              // number of bytes (400/411/hang); let the runtime compute it.
+              headers.delete("content-length")
+              headers.delete("content-encoding")
+            } catch (error) {
+              return Response.json({ error: { message: safeError(error), type: "invalid_request" } }, { status: 400 })
+            }
             // TTFB guard: abort the underlying fetch if headers never arrive, so
             // a dead connection cannot hold the single concurrency slot.
             const ctrl = new AbortController()
@@ -1508,42 +1549,63 @@ async function MsmoliPlusPlugin(input = {}) {
             callerSignal?.addEventListener("abort", linkAbort, { once: true })
             let timedOut = false
             const ttfbTimer = setTimeout(() => { timedOut = true; ctrl.abort() }, TTFB_MS)
-            let response
-            try {
-              response = await fetch(reqInput, { ...init, headers, signal: ctrl.signal })
-            } catch (error) {
+            const settleGuards = () => {
               clearTimeout(ttfbTimer)
               callerSignal?.removeEventListener("abort", linkAbort)
-              if (alreadyAborted()) return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
+            }
+            // Everything past the URL/auth guards runs inside one outer catch.
+            // A transport rejection (DNS/TLS/ECONNRESET/dead proxy) escaping as
+            // a rejected promise takes the whole plugin host down with it, so
+            // every failure below must leave as a Response instead.
+            try {
+              let response
+              try {
+                response = await fetch(reqInput, { ...init, headers, signal: ctrl.signal })
+              } catch (error) {
+                // Cancellation and first-byte timeout keep their own codes;
+                // anything else falls through to the outer catch and is
+                // normalised to 502 upstream_reset.
+                if (alreadyAborted()) {
+                  settleGuards()
+                  return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
+                }
+                if (timedOut) {
+                  settleGuards()
+                  return Response.json({ error: { message: "ModelScope 首字节超时" } }, { status: 504 })
+                }
+                throw error
+              }
+              settleGuards()
+              const ct = response.headers.get("content-type") || ""
+              const isSSE = ct.includes("text/event-stream") && response.body
+              let body = response.body
+              if (isSSE) body = idleWatchSSE(body, SSE_IDLE_MS, () => ctrl.abort())
+              // A JSON body that stalls after its headers would hold the single
+              // concurrency slot with no timer at all; any byte counts as progress.
+              else if (body) body = idleWatchBody(body, TTFB_MS, () => ctrl.abort())
+              // After headers the fetch promise has settled, so only the plugin can
+              // still tear the body down when the caller walks away (V2).
+              if (body && callerSignal) {
+                const detach = () => callerSignal.removeEventListener("abort", linkAbort)
+                body = cancellableBody(body, callerSignal, detach)
+              }
+              // Upstream 429 carries no Retry-After (measured 2026-12-11); the
+              // gateway needs one to back off. Injected AFTER the body guards so a
+              // stalling 429 body is still watched and still cancellable.
+              if (response.status === 429 && !response.headers.get("retry-after")) {
+                const h = new Headers(response.headers)
+                h.set("retry-after", "30")
+                return new Response(body, { status: response.status, statusText: response.statusText, headers: h })
+              }
+              if (isSSE) return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+              if (body !== response.body) return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+              return response
+            } catch (error) {
+              settleGuards()
+              if (alreadyAborted() || isAbort(error)) return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
               if (timedOut) return Response.json({ error: { message: "ModelScope 首字节超时" } }, { status: 504 })
-              throw error
+              return Response.json({ error: { message: safeError(error), type: "upstream_reset" } }, { status: 502 })
             }
-            clearTimeout(ttfbTimer)
-            callerSignal?.removeEventListener("abort", linkAbort)
-            const ct = response.headers.get("content-type") || ""
-            const isSSE = ct.includes("text/event-stream") && response.body
-            let body = response.body
-            if (isSSE) body = idleWatchSSE(body, SSE_IDLE_MS, () => ctrl.abort())
-            // A JSON body that stalls after its headers would hold the single
-            // concurrency slot with no timer at all; any byte counts as progress.
-            else if (body) body = idleWatchBody(body, TTFB_MS, () => ctrl.abort())
-            // After headers the fetch promise has settled, so only the plugin can
-            // still tear the body down when the caller walks away (V2).
-            if (body && callerSignal) {
-              const detach = () => callerSignal.removeEventListener("abort", linkAbort)
-              body = cancellableBody(body, callerSignal, detach)
-            }
-            // Upstream 429 carries no Retry-After (measured 2026-12-11); the
-            // gateway needs one to back off. Injected AFTER the body guards so a
-            // stalling 429 body is still watched and still cancellable.
-            if (response.status === 429 && !response.headers.get("retry-after")) {
-              const h = new Headers(response.headers)
-              h.set("retry-after", "30")
-              return new Response(body, { status: response.status, statusText: response.statusText, headers: h })
-            }
-            if (isSSE) return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
-            if (body !== response.body) return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
-            return response
           },
         }
       },
@@ -1652,9 +1714,13 @@ async function MsmoliPlusPlugin(input = {}) {
           try { catalog = await cachedCatalog(toolFetch(ctx.abort)) } catch (error) {
             // A cancelled call must reject; only a real outage may answer from the floor.
             if (isAbort(error)) throw error
-            catalog = liveFallback()
+            // Answering from the built-in floor is a degraded read, not the live
+            // catalogue: without the mark the agent would report a failed fetch
+            // as "these are all the models the site offers".
+            catalog = Object.assign(liveFallback(), { [FELL_BACK]: true })
           }
           return {
+            ...(catalog[FELL_BACK] ? { degraded: true, note: "目录读取失败，以下为内置实测清单，不代表站点当前全量可用模型。" } : {}),
             models: Object.values(catalog).map((m) => ({
               id: m.id, context: m.limit?.context || 0,
               reasoning: !!m.capabilities?.reasoning, toolcall: !!m.capabilities?.toolcall,

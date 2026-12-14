@@ -8,7 +8,7 @@ ModelScope 魔搭魔粒增强插件（Magpie）：模型调用 + 魔粒用量面
 |---|---|
 | 🗓️ **每日自动登录** | 签到钩子调用 `GET /api/v1/users/login/info`，触发站点每日发放：注册并登录 +200 魔粒、绑定阿里云 +50 魔粒（当日有效，24h 过期） |
 | ❤️ **自动喜欢任务** | 同一签到流程顺手对真实模型执行 `PUT /api/v1/models/<model>/stars`，收藏/喜欢任务 +2 魔粒/次，受站点当日剩余次数（`earn/rules` 的 `today_remain`）与插件开关双重约束；自动从未收藏过的可用模型里挑目标并记住已收藏的，PUT 间隔 1.2s |
-| 📊 **魔粒用量卡片** | 余额、当日入账/支出、今日 API 调用次数、今日还可喜欢次数、最近到期时间 |
+| 📊 **魔粒用量卡片** | 余额、当日入账/支出、今日 API 调用次数、今日还可喜欢次数、最近一笔魔粒到期时间（无厂商额度上限时不编造百分比） |
 | 🧠 **模型调用** | 官方 OpenAI 兼容 API `https://api-inference.model%73cope.cn/v1`；目录实时读取 `/v1/models`，失败时保留兜底模型 |
 | 🔄 **会话轮换自愈** | ModelScope 会用 `Set-Cookie` 轮换 `m_session_id`（实测：旧令牌立即 401）。插件维护 cookie jar，并把轮换后的令牌回写到账号，宿主重启后仍可用 |
 | 🪪 **任务清单页** | `tasks.html`：官方奖励条件清单，可本地勾选（浏览器 localStorage），用于跟踪需人工完成的长期任务 |
@@ -66,7 +66,11 @@ node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生
 
 140 项单元测试 + 36 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
 
+> 上面的测试/自检数量是基线说明；当前实际为 **167 项单元测试 + 38 项交付自检**，以 `npm test`、`npm run check` 的输出为准。
+
 ## 变更记录
+
+- **0.3.24**：第十三轮自检，两路独立终审 + 变异验证，修复 7 处确证缺陷（3 处首轮审计 + 2 处同类扫描 + 2 处终局审计）。① **传输异常冒出插件进程**：`loader.fetch` 只把 abort/TTFB 归一成 Response，DNS/TLS/ECONNRESET/死代理原样 `throw`，rejected promise 冒到宿主会让整个插件进程退出、所有 provider 一起掉线。现在最外层 catch 兜底：取消 499、首字节超时 504、其余传输/包装异常一律 `502 upstream_reset`；SSE 空闲看门狗的 `reader.cancel` 同样加同步抛错保护（定时器回调内的 uncaught 是同一类故障）。② **额度卡片编造厂商从未声明的周期**：`used%` 分母在「今日入账」与「今日支出+余额」间切换，二者都不是站点上报的额度上限；`resetsAt` 取单笔奖励的 `expire_at`，却被宿主当整池重置时间显示并参与 `used>=98` 路由淘汰。现在窗口只报真实余额与收支（`balance`/`display`），省略 `used/amount/limit/resetsAt/span`，单笔到期只在文案里如实说明。③ **三道凭据闸的认证码集合分裂**：`readSiteData` 只认 401/`10010101003`/`user not logged in`，两道轮换闸各自复制 `/InvalidAuthentication/i`；同一份 `200 + InvalidAuthentication` 被主闸判「余额接口返回失败」、被轮换闸判死凭据——账号永不登出且活轮换被丢。现在码只定义一次并并入 `unauthorizedOf`，七处调用共用。④ **目录回退静默**：`modelscope_models` 读目录失败时用内置实测清单作答却不标注，agent 会把降级结果当成站点当前全量；现在回退带 `degraded:true` 与说明。⑤ 同步更新回归断言，新增传输异常、200 认证信封、降级目录、敌意 reader 四项测试；终局审计又抓出两处：⑥ **头部构造仍在异常兜底之外**：`new Headers(init.headers)` 遇到含控制字符的值（调用方传 `x-probe: bad\nvalue`）抛 `TypeError`，发生在 transport try 之前，rejected promise 同样冒到宿主；现在单独兜成 `400 invalid_request`，且请求根本不到上游。⑦ **把厂商没报的奖励额合成后说成「到账」**：`earnedOf` 用 `today_used × amount` 造数额，而同一份 rules 回答在喜欢路径只肯报估计值；消费点的 `?? 0` 又把「未知」进一步说成「此前已到账」。现在 `earnedOf` 只认 `today_earned_amount`，缺席规则贡献 0、在场但数额缺席则整组未知，文案改为「以官网发放记录为准」。另补 capabilities 五类布尔与工具返回值可序列化的断言（此前变异成 `input.image:true` 时 163 项全绿）。变异 M1–M5 与 M30–M32 **8/8 KILLED**。167 项测试全绿，38 项自检全绿。
 
 - **0.3.23**：凭据闸的第三处口径错误，同链收口。`persistRotation` 的 per-site 谓词原本是 `response.status !== 200 || okEnvelope(body) || authRefusal`：`okEnvelope` 为真（站点已接受会话）反而**增加拒绝计数**；改成 `status !== 200` 后仍把 201/204/400/404 当成凭据拒绝。而两道姊妹闸（`readSiteData` 的 `unauthorizedOf`、`confirmSpentToken` 的 `unauthorizedOf || InvalidAuthentication`）只认真正的认证拒绝；三处对同一回答给三种结论。单站账号的本站给出形状性回答、外站例行 401，于是 `definitive === SITES.length` → 丢活轮换 → 下次读把账号判 `expired`。现在统一为 `authRefusal`（401/`10010101003`/`user not logged in`/`InvalidAuthentication`），5xx/429/408/403 与 200 信封噪声全部 inconclusive。实测七种本站回答：只有 401 / 200 认证拒绝码丢弃轮换，其余六种（含 200 缺余额、业务信封、403、500、201、204、400、404）全部保留。新增测试覆盖十种回答，变异 M24/M25/M26 **3/3 KILLED**。160 项测试全绿，38 项自检全绿。
 

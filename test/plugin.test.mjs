@@ -102,11 +102,15 @@ test("summarizes ledger, rate limit and remaining task counters", () => {
     now,
   )
   assert.equal(result.balance, "249.5 魔粒可用")
-  assert.equal(result.windows[0].amount, 0.5)
-  assert.equal(result.windows[0].limit, 250)
-  assert.equal(result.windows[0].used, 0.2)
-  assert.equal(result.windows[0].resetsAt, "2026-12-08T00:00:00.000Z")
+  // The site reports a balance and a ledger, never an allowance ceiling or a
+  // period boundary: the window must not invent used/amount/limit/resetsAt.
+  assert.equal(result.windows[0].used, undefined)
+  assert.equal(result.windows[0].amount, undefined)
+  assert.equal(result.windows[0].limit, undefined)
+  assert.equal(result.windows[0].resetsAt, undefined)
+  assert.equal(result.windows[0].span, undefined)
   assert.match(result.windows[0].display, /今日用 0.5 \/ 入账 250/)
+  assert.match(result.windows[0].display, /最近一笔魔粒 2026-12-08 08:00:00 到期/)
   assert.match(result.windows[0].display, /今日 API 调用 9 次/)
   assert.match(result.windows[0].display, /今日还可喜欢 7 次/)
   assert.match(result.windows[0].display, /今日登录奖励 已领/)
@@ -139,7 +143,9 @@ test("unauthorizedOf stays narrow: no sign-out on 403, 429 or generic text", () 
 
 test("earnedOf reads the site's own amount fields", () => {
   assert.equal(earnedOf({ today_earned_amount: 200, today_used: 1, amount: 200 }), 200)
-  assert.equal(earnedOf({ today_used: 2, amount: 50 }), 100)
+  // A `today_used × amount` product is a synthesis the site never reported:
+  // reporting it as a credited grant is exactly what the like path refuses.
+  assert.equal(earnedOf({ today_used: 2, amount: 50 }), null)
   assert.equal(earnedOf({}), null)
 })
 
@@ -1150,7 +1156,7 @@ test("ledger pagination dedupes a row repeated across a page boundary", async ()
   }
   try {
     const data = await T8.readSiteData(R8_TOKEN)
-    assert.equal(data.windows[0].limit, 59, "a row repeated across the boundary must count once")
+    assert.match(data.windows[0].display, /入账 59/, "a row repeated across the boundary must count once")
   } finally { globalThis.fetch = orig }
 })
 
@@ -1484,7 +1490,7 @@ test("unreadable counters still report completed likes honestly", async () => {
   } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
 })
 
-test("used% is clamped to 100 even when spend exceeds the earned denominator", () => {
+test("overspending is reported as real figures, never a synthetic quota", () => {
   const day = `${r8day()} 10:00:00`
   const balance = { success: true, data: { available_balance: 0 } }
   const ledger = { success: true, data: { records: [
@@ -1492,9 +1498,10 @@ test("used% is clamped to 100 even when spend exceeds the earned denominator", (
     { id: 2, type: "SPEND_CONFIRM", total_amount: 110, gmt_created: day },
   ], total: 2, page_size: 50 } }
   const s = T8.summarize(balance, ledger, {}, { success: true, data: [] })
-  assert.equal(s.windows[0].used, 100)
-  assert.equal(s.windows[0].amount, 110)
-  assert.equal(s.windows[0].limit, 10)
+  assert.equal(s.windows[0].used, undefined)
+  assert.equal(s.windows[0].limit, undefined)
+  assert.match(s.windows[0].display, /今日用 110 \/ 入账 10 · 余额 0/)
+  assert.match(s.balance, /^0 魔粒可用$/)
 })
 
 test("three consecutive site errors stop likes instead of hammering and misattributing", async () => {
@@ -1933,22 +1940,7 @@ test("a streak of model-level 4xx is not a site outage", async () => {
   } finally { globalThis.fetch = orig; R10.resetCatalogCache() }
 })
 
-test("used% and amount/limit agree when overspending with balance left", () => {
-  const day = `${r8day()} 10:00:00`
-  const balance = { success: true, data: { available_balance: 100 } }
-  const ledger = { success: true, data: { records: [
-    { id: 1, type: "EARN", total_amount: 10, gmt_created: day },
-    { id: 2, type: "SPEND_CONFIRM", total_amount: 30, gmt_created: day },
-  ], total: 2, page_size: 50 } }
-  const w = R10.summarize(balance, ledger, {}, { success: true, data: [] }).windows[0]
-  // Numeric anchors, not a self-proving identity: deriving `used` from the
-  // returned amount/limit is true for ANY denominator, so it pinned nothing.
-  assert.equal(w.amount, 30)
-  assert.equal(w.limit, 130, "overspending with balance left denominates spent+available, not earned")
-  assert.equal(w.used, 23.08)
-})
-
-test("the used% denominator picks the right branch in every overspend shape", () => {
+test("balance and ledger figures stay authoritative in every spend shape", () => {
   const day = `${r8day()} 10:00:00`
   const mk = (earned, spent, available) => {
     const records = []
@@ -1960,12 +1952,14 @@ test("the used% denominator picks the right branch in every overspend shape", ()
       {}, { success: true, data: [] },
     ).windows[0]
   }
-  // earned>0, spent<=earned, balance left → earned is the denominator
-  assert.deepEqual([mk(100, 40, 5).amount, mk(100, 40, 5).limit, mk(100, 40, 5).used], [40, 100, 40])
-  // earned>0, spent>earned, no balance → earned, capped at 100
-  assert.deepEqual([mk(10, 30, 0).amount, mk(10, 30, 0).limit, mk(10, 30, 0).used], [30, 10, 100])
-  // no earnings at all → spent+available
-  assert.deepEqual([mk(0, 30, 70).amount, mk(0, 30, 70).limit, mk(0, 30, 70).used], [30, 100, 30])
+  for (const [earned, spent, available] of [[100, 40, 5], [10, 30, 0], [0, 30, 70]]) {
+    const w = mk(earned, spent, available)
+    assert.equal(w.used, undefined)
+    assert.equal(w.amount, undefined)
+    assert.equal(w.limit, undefined)
+    assert.equal(w.resetsAt, undefined)
+    assert.match(w.display, new RegExp(`今日用 ${spent} / 入账 ${earned} · 余额 ${available}`))
+  }
 })
 
 test("a duplicated like_models entry is only attempted once", async () => {
@@ -2600,6 +2594,138 @@ test("a host abort keeps its own identity through the redirect rewrite", async (
       return true
     },
   )
+})
+
+test("transport failures leave loader.fetch as a Response, never a rejection", async () => {
+  const orig = globalThis.fetch
+  const loader = await (await pluginFactory({})).auth.loader(async () => ({ type: "api", key: "ms-" + "r12-transport-token" }))
+  try {
+    globalThis.fetch = async () => { throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) }
+    const r = await loader.fetch("https://api-inference.modelscope.cn/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "x", stream: true }),
+    })
+    assert.equal(r.status, 502, "a transport rejection must not escape as a promise rejection")
+    const body = await r.json()
+    assert.equal(body.error.type, "upstream_reset")
+  } finally { globalThis.fetch = orig }
+})
+
+test("a 200 auth envelope is a refusal in every credential guard", async () => {
+  const orig = globalThis.fetch
+  const got = { response: { status: 200, ok: true }, body: { success: false, Code: "InvalidAuthentication", Message: "invalid authentication" } }
+  assert.equal(unauthorizedOf(got), true)
+  globalThis.fetch = async () => r8json({ success: false, Code: "InvalidAuthentication", Message: "invalid authentication" }, 200)
+  try {
+    await assert.rejects(
+      () => T8.readSiteData(R9_TOKEN),
+      (e) => { assert.equal(e.signIn, "expired"); return true },
+      "the main reader must agree with the two rotation guards",
+    )
+  } finally { globalThis.fetch = orig }
+  // Guard against a fourth copy of the auth-code test drifting away again:
+  // the predicate from unauthorizedOf onward must contain no second regex.
+  const src = readFileSync(new URL("../index.mjs", import.meta.url), "utf8")
+  assert.equal(src.slice(src.indexOf("function unauthorizedOf")).includes("InvalidAuthentication"), false)
+})
+
+test("modelscope_models marks a floor answer as degraded instead of a complete catalogue", async () => {
+  const plugin = await pluginFactory({})
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => { throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) }
+  try {
+    T8.resetCatalogCache()
+    const r = await plugin.tool.modelscope_models.execute({}, {})
+    assert.equal(r.degraded, true, "a fallback must never pass as the live catalogue")
+    assert.match(r.note, /不代表站点当前全量/)
+    assert.ok(r.models.length > 0, "the measured floor is still useful, just labelled")
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+test("an idle watchdog survives a reader whose cancel throws synchronously", async () => {
+  let cancelCalls = 0
+  const hostile = {
+    getReader: () => ({
+      read: () => new Promise(() => {}),
+      cancel: () => { cancelCalls++; throw new Error("already released") },
+    }),
+  }
+  let fired = false
+  const watched = idleWatchSSE(hostile, 25, () => { fired = true })
+  const reader = watched.getReader()
+  const pending = reader.read().catch((e) => e)
+  await new Promise((r) => setTimeout(r, 80))
+  assert.equal(fired, true)
+  assert.equal(cancelCalls, 1)
+  const err = await pending
+  assert.ok(err instanceof Error, "the watched stream must error after the idle timeout")
+})
+
+test("every declared model spells out all five capability booleans", async () => {
+  const plugin = await pluginFactory({})
+  const config = { provider: {} }
+  plugin.config(config)
+  const models = Object.values(config.provider[PROVIDER_ID].models)
+  assert.ok(models.length > 0)
+  for (const m of models) {
+    assert.deepEqual(Object.keys(m.capabilities.input).sort(), ["audio", "image", "pdf", "text", "video"])
+    assert.deepEqual(Object.keys(m.capabilities.output).sort(), ["audio", "image", "pdf", "text", "video"])
+    assert.equal(m.capabilities.input.text, true)
+    assert.equal(m.capabilities.output.text, true)
+    for (const k of ["image", "audio", "video", "pdf"]) {
+      // A model silently claiming an unsupported modality breaks routing.
+      assert.equal(m.capabilities.input[k], false, `${m.id}: ${k} input must be explicitly off`)
+      assert.equal(m.capabilities.output[k], false, `${m.id}: ${k} output must be explicitly off`)
+    }
+    for (const k of ["reasoning", "temperature", "toolcall", "attachment"]) {
+      assert.equal(typeof m.capabilities[k], "boolean", `${m.id}: ${k} must be an explicit boolean`)
+    }
+  }
+})
+
+test("tool results are JSON-serializable", async () => {
+  const plugin = await pluginFactory({})
+  const orig = globalThis.fetch
+  globalThis.fetch = siteMock("catnir")
+  try {
+    const r = await plugin.tool.modelscope_models.execute({}, {})
+    assert.deepEqual(JSON.parse(JSON.stringify(r)).models.map((m) => m.id), r.models.map((m) => m.id))
+  } finally { globalThis.fetch = orig }
+})
+
+test("a malformed request header becomes a Response, not a rejected promise", async () => {
+  const orig = globalThis.fetch
+  let upstream = 0
+  const loader = await (await pluginFactory({})).auth.loader(async () => ({ type: "api", key: "ms-" + "r12-header-token" }))
+  try {
+    globalThis.fetch = async () => { upstream++; return new Response("{}", { status: 200 }) }
+    // `new Headers` throws on a control character in a value. That happens
+    // BEFORE the transport try, so without its own guard it rejected the hook.
+    const r = await loader.fetch("https://api-inference.modelscope.cn/v1/chat/completions", {
+      method: "POST", headers: { "x-probe": "bad\nvalue" }, body: "{}",
+    })
+    assert.equal(r.status, 400)
+    assert.equal(upstream, 0, "an unusable request must never reach the upstream")
+    const body = await r.json()
+    assert.equal(body.error.type, "invalid_request")
+  } finally { globalThis.fetch = orig }
+})
+
+test("runTasks never states a credited amount the site did not report", async () => {
+  const jar = cookieJarFrom("ms-" + "test-token")
+  let rulesCalls = 0
+  const { fetchImpl } = fakeSite({
+    login: () => json({ success: true }),
+    rules: () => {
+      rulesCalls++
+      // The rule is present but today_earned_amount never is: the site is not
+      // reporting a grant, so `today_used × amount` must not be promoted into one.
+      return json({ success: true, data: [{ rule_key: "daily_active", today_used: rulesCalls === 1 ? 0 : 1, today_remain: rulesCalls === 1 ? 1 : 0, amount: 200 }] })
+    },
+    stars: () => json({}),
+  })
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: () => 0 } } }, fetchImpl)
+  assert.ok(!/到账 \d/.test(result.message), `must not state a credited number: ${result.message}`)
+  assert.match(result.message, /以官网发放记录为准/)
 })
 
 test("cleanup temp state dir", () => {
