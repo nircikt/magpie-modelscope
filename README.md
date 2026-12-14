@@ -64,7 +64,7 @@ node --test test/plugin.test.mjs   # 单元（模拟响应，不发真实请求�
 node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生）
 ```
 
-140 项单元测试 + 36 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
+140 项单元测试 + 36 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。`test/live-card-sweep.mjs` 实机验证卡片按钮一次扫完当日配额（打印按钮文案、PUT 次数与前后余额）。
 
 > 上面的测试/自检数量是基线说明；当前实际为 **190 项单元测试 + 39 项交付自检**，以 `npm test`、`npm run check` 的输出为准。
 >
