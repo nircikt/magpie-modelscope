@@ -1,4 +1,5 @@
 import test from "node:test"
+import { mock } from "node:test"
 import assert from "node:assert/strict"
 import pluginFactory, { __test } from "../index.mjs"
 
@@ -96,7 +97,7 @@ test("summarizes ledger, rate limit and remaining task counters", () => {
     ] } },
     { Success: true, Data: { currentUsagePerDay: 9 } },
     { success: true, data: [
-      { rule_key: "daily_active", today_used: 1, today_remain: 0 },
+      { rule_key: "daily_active", daily_cap: 1, today_used: 1, today_remain: 0, today_earned_amount: 200 },
       { rule_key: "interaction_like", today_remain: 7 },
     ] },
     now,
@@ -114,6 +115,40 @@ test("summarizes ledger, rate limit and remaining task counters", () => {
   assert.match(result.windows[0].display, /今日 API 调用 9 次/)
   assert.match(result.windows[0].display, /今日还可喜欢 7 次/)
   assert.match(result.windows[0].display, /今日登录奖励 已领/)
+})
+
+// `today_remain === 0` also describes a rule with no daily quota at all — the
+// live rules table has a dozen entries shaped {daily_cap:0, today_used:0,
+// today_remain:0}. Reading that as "已领" stated a claim the payload contradicts.
+test("does not call a zero-quota rule '已领'", () => {
+  const now = Date.parse("2026-12-06T20:00:00.000Z")
+  const display = (rule) => summarize(
+    { success: true, data: { available_balance: "1" } },
+    { success: true, data: { records: [] } },
+    null,
+    { success: true, data: [rule] },
+    now,
+  ).windows[0].display
+  // No cap, nothing used, nothing earned: no status claim at all.
+  assert.doesNotMatch(display({ rule_key: "daily_active", daily_cap: 0, today_used: 0, today_remain: 0, today_earned_amount: 0 }), /已领|未领/)
+  // A real cap of 1 with remain 0 and no usage/earning evidence: still no claim.
+  assert.doesNotMatch(display({ rule_key: "daily_active", daily_cap: 1, today_remain: 0 }), /已领|未领/)
+  // Positive evidence from the same payload is what earns the claim.
+  assert.match(display({ rule_key: "daily_active", daily_cap: 1, today_used: 1, today_remain: 0, today_earned_amount: 200 }), /今日登录奖励 已领/)
+  assert.match(display({ rule_key: "daily_active", daily_cap: 1, today_used: 0, today_remain: 1 }), /今日登录奖励 未领/)
+})
+
+// available_balance is a reported fact; clamping a negative to 0 hid a real
+// account state from the host and from modelscope_status.
+test("reports a negative balance instead of clamping it to zero", () => {
+  const now = Date.parse("2026-12-06T20:00:00.000Z")
+  const result = summarize(
+    { success: true, data: { available_balance: "-12.5" } },
+    { success: true, data: { records: [] } },
+    null, null, now,
+  )
+  assert.equal(result.balance, "-12.5 魔粒可用")
+  assert.match(result.windows[0].display, /余额为负/)
 })
 
 test("rejects malformed usage payload rather than reporting zero", () => {
@@ -2610,6 +2645,31 @@ test("transport failures leave loader.fetch as a Response, never a rejection", a
   } finally { globalThis.fetch = orig }
 })
 
+// The other timedOut branch: headers never arrive, the TTFB timer fires and
+// aborts the wire. Both 504 returns used to be untested — a mutation turning
+// either status into anything else left the whole suite green.
+test("a first-byte timeout answers 504, not a generic upstream reset", async () => {
+  const orig = globalThis.fetch
+  const loader = await (await pluginFactory({})).auth.loader(async () => ({ type: "api", key: "ms-" + "ttfb-timeout-token" }))
+  mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    // Never settles on its own: only the TTFB abort can end it.
+    globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true })
+    })
+    const pending = loader.fetch("https://api-inference.modelscope.cn/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "x", stream: true }),
+    })
+    // Let the nested awaits install the timer before advancing it.
+    await new Promise((resolve) => setImmediate(resolve))
+    mock.timers.tick(TTFB_MS + 1)
+    const r = await pending
+    assert.equal(r.status, 504, "a first-byte timeout keeps its own status")
+    const body = await r.json()
+    assert.match(body.error.message, /首字节超时/)
+  } finally { mock.timers.reset(); globalThis.fetch = orig }
+})
+
 test("a 200 auth envelope is a refusal in every credential guard", async () => {
   const orig = globalThis.fetch
   const got = { response: { status: 200, ok: true }, body: { success: false, Code: "InvalidAuthentication", Message: "invalid authentication" } }
@@ -2638,6 +2698,33 @@ test("modelscope_models marks a floor answer as degraded instead of a complete c
     assert.equal(r.degraded, true, "a fallback must never pass as the live catalogue")
     assert.match(r.note, /不代表站点当前全量/)
     assert.ok(r.models.length > 0, "the measured floor is still useful, just labelled")
+  } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
+})
+
+// The serializable test only checked types, so a hard-coded false in the tool
+// output was invisible. Pin the values to their single source of truth.
+test("the models tool reports each model's real capability flags", async () => {
+  const plugin = await pluginFactory({})
+  const orig = globalThis.fetch
+  T8.resetCatalogCache()
+  try {
+    globalThis.fetch = siteMock("caps")
+    const r = await plugin.tool.modelscope_models.execute({}, {})
+    const byId = new Map(r.models.map((m) => [m.id, m]))
+    const src = T8.LIVE_MODELS
+    let checked = 0
+    for (const id of src) {
+      const row = byId.get(id)
+      if (!row) continue
+      const entry = T8.liveFallback()[id]
+      assert.equal(row.reasoning, !!entry.capabilities?.reasoning, `${id} reasoning`)
+      assert.equal(row.toolcall, !!entry.capabilities?.toolcall, `${id} toolcall`)
+      checked++
+    }
+    assert.ok(checked > 0, "at least one live model must be comparable")
+    // At least one model in the set reasons, or the assertion above is vacuous.
+    assert.ok(r.models.some((m) => m.reasoning === true), "a reasoning model must report true")
+    assert.ok(r.models.some((m) => m.reasoning === false), "a non-reasoning model must report false")
   } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
 })
 
@@ -2726,6 +2813,110 @@ test("runTasks never states a credited amount the site did not report", async ()
   const result = await runTasks(SITE, jar, { input: { magpie: { option: () => 0 } } }, fetchImpl)
   assert.ok(!/到账 \d/.test(result.message), `must not state a credited number: ${result.message}`)
   assert.match(result.message, /以官网发放记录为准/)
+})
+
+// An empty rules table says nothing about today's grant. Treating "zero rules
+// matched" as "today's total is 0" reported the historical grant as this run's
+// gain and then explained the zero diff as "此前已到账".
+test("runTasks does not claim '此前已到账' when no daily rule was observed", async () => {
+  const jar = cookieJarFrom("ms-" + "test-token")
+  const { fetchImpl } = fakeSite({
+    login: () => json({ success: true }),
+    rules: () => json({ success: true, data: [] }),
+    stars: () => json({}),
+  })
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: () => 0 } } }, fetchImpl)
+  assert.doesNotMatch(result.message, /此前已到账/)
+  assert.doesNotMatch(result.message, /到账 \d/)
+  assert.match(result.message, /以官网发放记录为准/)
+})
+
+// A duplicate PUT is the site refusing an idempotent no-op. Folding it into
+// "成功 N 个" reported targets as rewarded that the site never counted.
+test("runTasks reports duplicate targets separately from successes", async () => {
+  const jar = cookieJarFrom("ms-" + "test-token")
+  let puts = 0
+  const { fetchImpl } = fakeSite({
+    login: () => json({ success: true }),
+    // Counters unreadable: the local counts are what get reported.
+    rules: () => json({ success: false, message: "busy" }),
+    stars: () => {
+      puts++
+      return puts === 1
+        ? json({ Code: 10010901002, Message: "重复操作，请稍后重试。", Success: false }, 400)
+        : json({ Code: 200, Success: true, Data: { Stars: 1 } })
+    },
+  })
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: (p, k) => (k === "auto_likes" ? 2 : null) } } }, fetchImpl)
+  assert.match(result.message, /自动喜欢成功 2 个/)
+  assert.match(result.message, /其中 1 个已收藏过/)
+  assert.doesNotMatch(result.message, /成功 3 个/)
+})
+
+// An upstream error whose `message` is a throwing getter used to make
+// safeError itself throw — from inside the catch that was building the
+// returned error object, turning "never reject" into a rejection.
+test("safeError survives an error object whose message getter throws", () => {
+  const evil = {}
+  Object.defineProperty(evil, "message", { get() { throw new Error("BOOM") } })
+  assert.doesNotThrow(() => safeError(evil))
+  assert.equal(typeof safeError(evil), "string")
+  assert.equal(safeError(evil, "ms-sometoken123456"), "请求失败")
+})
+
+test("a credential store that throws a hostile error is a returned failure, not a rejection", async () => {
+  const evil = {}
+  Object.defineProperty(evil, "message", { get() { throw new Error("BOOM") } })
+  const plugin = await pluginFactory({})
+  const badAuth = async () => { throw evil }
+  for (const hook of ["usage", "checkin"]) {
+    const out = await plugin.auth[hook](badAuth)
+    assert.equal(typeof out, "object", `${hook} must return an object`)
+    assert.ok(out.error || out.outcome === "failed", `${hook} reports the failure`)
+  }
+  const action = await plugin.auth.action(badAuth, PROVIDER_ID, { id: "checkin" })
+  assert.equal(typeof action.message, "string")
+})
+
+// The third argument is the host's card-action context. `= {}` as a default
+// only covers undefined; a null used to fail the destructuring and reject.
+test("auth.action tolerates a null options argument", async () => {
+  const plugin = await pluginFactory({})
+  const getAuth = async () => ({ type: "api", key: "ms-" + "abcdefghijklmnop" })
+  const out = await plugin.auth.action(getAuth, PROVIDER_ID, null)
+  assert.equal(typeof out, "object")
+  assert.match(out.message, /未知操作/)
+})
+
+// A synchronous hook with no catch above it must not throw on its argument.
+test("config tolerates a null argument instead of throwing", async () => {
+  const plugin = await pluginFactory({})
+  assert.doesNotThrow(() => plugin.config(null))
+  const cfg = {}
+  plugin.config(cfg)
+  assert.ok(cfg.provider[PROVIDER_ID].models)
+})
+
+// The tool hooks receive a ctx carrying the host abort. modelscope_models
+// already degraded on a bad ctx; status and checkin threw instead.
+test("tool hooks tolerate a null ctx", async () => {
+  const plugin = await pluginFactory({})
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => json({ success: true, data: { available_balance: "1", records: [] } })
+  try {
+    for (const name of ["modelscope_status", "modelscope_models", "modelscope_checkin"]) {
+      // modelscope_status/checkin also need a stored token; either an answer or
+      // a thrown "not logged in" is fine — what must not happen is a TypeError
+      // about reading 'abort' off null.
+      try {
+        await plugin.tool[name].execute({}, null)
+      } catch (error) {
+        assert.doesNotMatch(safeError(error), /reading 'abort'|of null|of undefined/, `${name}: ${safeError(error)}`)
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
 
 test("cleanup temp state dir", () => {

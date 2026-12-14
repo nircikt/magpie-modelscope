@@ -790,7 +790,11 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
       }
     }
   }
-  const available = money(Math.max(0, Number(balanceBody.data.available_balance)))
+  // The site's available_balance is a reported fact, not a derived quantity:
+  // clamping a negative to 0 hid a real account state from the host and tools.
+  // Report it verbatim (with a note so a negative is not read as a display bug).
+  const availableRaw = Number(balanceBody.data.available_balance)
+  const available = money(numeric(balanceBody.data.available_balance) ? availableRaw : 0)
   earned = money(Math.max(0, earned))
   spent = money(Math.max(0, spent))
   const rateData = rateBody?.Data ?? rateBody?.data ?? {}
@@ -802,11 +806,23 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
   }
   const remainLike = remainOf("interaction_like")
   const remainDaily = remainOf("daily_active")
+  // "已领" is a factual claim. `today_remain === 0` alone also occurs when the
+  // rule has no daily quota at all (daily_cap=0, today_used=0, earned=0) — that
+  // is "no allowance", not "already claimed". Require positive evidence from
+  // the SAME payload: a used/earned figure, and a real daily cap of 1.
+  const dailyRule = rules.get("daily_active")
+  const dailyCap = dailyRule && numeric(dailyRule.daily_cap) ? Number(dailyRule.daily_cap) : null
+  const dailyUsed = dailyRule && numeric(dailyRule.today_used) ? Number(dailyRule.today_used) : null
+  const dailyEarned = dailyRule && numeric(dailyRule.today_earned_amount) ? Number(dailyRule.today_earned_amount) : null
+  const dailyClaimed = dailyCap === 1 && (dailyUsed >= 1 || dailyEarned > 0)
+  const dailyUnclaimed = dailyCap === 1 && remainDaily !== null && remainDaily > 0 && !(dailyUsed >= 1 || dailyEarned > 0)
+  const dailyLabel = dailyClaimed ? "已领" : dailyUnclaimed ? "未领" : null
   const notes = [
     `今日用 ${spent} / 入账 ${earned} · 余额 ${available}`,
+    ...(availableRaw < 0 ? ["余额为负，请核对官网"] : []),
     ...(calls === null ? [] : [`今日 API 调用 ${calls} 次`]),
     ...(remainLike === null ? [] : [`今日还可喜欢 ${remainLike} 次`]),
-    ...(remainDaily === null ? [] : [`今日登录奖励 ${remainDaily === 0 ? "已领" : "未领"}`]),
+    ...(dailyLabel ? [`今日登录奖励 ${dailyLabel}`] : []),
     // A single grant's expiry, stated as such. It is NOT a pool reset.
     ...(earliest ? [`最近一笔魔粒 ${earliestLabel} 到期`] : []),
     ...(partial ? ["流水只读到最近部分记录"] : []),
@@ -1073,7 +1089,11 @@ async function runTasks(site, jar, opts, fetchImpl) {
       const limit = Math.min(MAX_LIKE_ATTEMPTS, budget + 8)
       let csrfRetried = false
       for (const model of candidates) {
-        if (done >= budget || attempts >= limit) break
+        // A duplicate consumes no site quota (the site refuses it), so it must
+        // not spend `budget`. It DOES mean the dedupe memory missed a target,
+        // and letting those repeats run to the attempt cap sent `budget + 8`
+        // PUTs for a request of N. Stop once repeats alone reach the budget.
+        if (done >= budget || already >= budget || attempts >= limit) break
         if (opts.signal?.aborted) { cancelled = true; break }
         if (attempts > 0) await sleepUnlessAborted(LIKE_PACING_MS, opts.signal)
         // Pacing may have been cut short by cancellation: firing one more PUT
@@ -1128,23 +1148,28 @@ async function runTasks(site, jar, opts, fetchImpl) {
   // An absent rule contributes nothing; a present rule whose earned figure the
   // site did not report makes the whole total unknown. Coalescing that null to 0
   // (the old `?? 0`) turned "the site never said" into "already credited".
+  // Zero matched rules is the same unknown — an empty rules table is no evidence
+  // that today's login grant was paid.
   const sumEarned = (map) => {
     if (!map) return null
     let total = 0
+    let matched = 0
     for (const key of dailyKeys) {
       const rule = map.get(key)
       if (!rule) continue
       const value = earnedOf(rule)
       if (value === null) return null
+      matched++
       total += value
     }
-    return total
+    return matched === 0 ? null : total
   }
   const dailyBefore = sumEarned(baseline)
   const dailyAfter = sumEarned(after)
   const likeAfter = after?.get("interaction_like")
   const likeBeforeUsed = before.get("interaction_like")
   const likeUsed = (rule) => (rule && numeric(rule.today_used) ? Number(rule.today_used) : null)
+  const likeEarned = (rule) => (rule && numeric(rule.today_earned_amount) ? Number(rule.today_earned_amount) : null)
   if (likeAfter) {
     const a = likeUsed(likeAfter)
     const b = likeUsed(likeBeforeUsed)
@@ -1153,7 +1178,9 @@ async function runTasks(site, jar, opts, fetchImpl) {
 
   if (dailyAfter !== null && dailyBefore !== null) {
     const gain = Math.max(0, dailyAfter - dailyBefore)
-    parts.push(gain > 0 ? `今日登录奖励到账 ${money(gain)} 魔粒` : "今日登录奖励此前已到账")
+    if (gain > 0) parts.push(`今日登录奖励到账 ${money(gain)} 魔粒`)
+    else if (dailyBefore > 0) parts.push("今日登录奖励此前已到账")
+    else parts.push("登录已触达，奖励以官网发放记录为准")
   } else {
     parts.push("登录已触达，奖励以官网发放记录为准")
   }
@@ -1161,10 +1188,22 @@ async function runTasks(site, jar, opts, fetchImpl) {
   // a zero counter diff must not claim "今日喜欢次数已用完".
   if (want > 0) {
     if (likeGain !== null) {
-      // Estimate ONLY from the site's own amount; a missing/zero/negative value
-      // must not fall back to a hard-coded guess.
-      const amt = numeric(likeAfter?.amount) ? Number(likeAfter.amount) : null
-      if (likeGain > 0) parts.push(`自动喜欢入账 ${likeGain} 次${amt !== null && amt > 0 ? `（约 ${money(likeGain * amt)} 魔粒）` : ""}`)
+      // The site's own reported earned delta is authoritative; `used × amount`
+      // is a synthesis that can directly contradict it (site says 3, we say 4).
+      // Use the reported figure first, and only fall back to a labelled estimate
+      // when the site did not report an earned amount for this rule.
+      const reportedDelta = (() => {
+        const ea = likeEarned(likeAfter)
+        const eb = likeEarned(likeBeforeUsed)
+        return ea !== null && eb !== null ? Math.max(0, ea - eb) : null
+      })()
+      if (likeGain > 0) {
+        if (reportedDelta > 0) parts.push(`自动喜欢入账 ${likeGain} 次（${money(reportedDelta)} 魔粒）`)
+        else {
+          const amt = numeric(likeAfter?.amount) ? Number(likeAfter.amount) : null
+          parts.push(`自动喜欢入账 ${likeGain} 次${amt !== null && amt > 0 ? `（约 ${money(likeGain * amt)} 魔粒）` : ""}`)
+        }
+      }
       else if (already > 0) parts.push(`自动喜欢 ${already} 个目标已收藏过，已跳过并记住`)
       else if (attempts > 0) parts.push(`自动喜欢 ${attempts} 次未增加入账`)
       // Only the site's own zero quota means "exhausted". An empty target pool
@@ -1172,9 +1211,12 @@ async function runTasks(site, jar, opts, fetchImpl) {
       // contradicted the site's remaining count.
       else if (remainToday === 0) parts.push("今日喜欢次数已用完")
     } else if (done > 0 || already > 0) {
-      // Counters unreadable (rules outage): report the honest local count
-      // instead of staying silent about likes that did succeed.
-      parts.push(`自动喜欢成功 ${done + already} 个（入账以官网发放记录为准）`)
+      // Counters unreadable (rules outage): report the honest local counts. A
+      // duplicate is an idempotent no-op, never folded into "成功".
+      const bits = []
+      if (done > 0) bits.push(`自动喜欢成功 ${done} 个（入账以官网发放记录为准）`)
+      if (already > 0) bits.push(`其中 ${already} 个已收藏过`)
+      parts.push(bits.join("，"))
     }
     if (breakerTripped) parts.push("站点暂时不可用，已停止喜欢")
     else if (siteErrors > 0) parts.push(`站点错误 ${siteErrors} 次`)
@@ -1289,10 +1331,24 @@ async function readSiteData(token, fetchImpl = fetch) {
   throw err
 }
 
+// Every catch in this file funnels through here to build the message of an
+// error OBJECT it then returns instead of rejecting. That makes this function
+// load-bearing: an upstream error whose `message` is a throwing getter (or a
+// value with a hostile toString) would throw HERE, inside a catch, and the
+// hook's "never reject" promise would fail with it. It must never throw.
 function safeError(error, token = "") {
-  let message = String(error?.message || error || "请求失败")
-  if (token) message = message.split(token).join("[令牌已隐藏]")
-  return message.replace(/ms-[\x21-\x7e]{8,}/g, "ms-…[已隐藏]").slice(0, 220)
+  let message
+  try {
+    message = String(error?.message || error || "请求失败")
+  } catch {
+    return "请求失败"
+  }
+  try {
+    if (token) message = message.split(token).join("[令牌已隐藏]")
+    return message.replace(/ms-[\x21-\x7e]{8,}/g, "ms-…[已隐藏]").slice(0, 220)
+  } catch {
+    return "请求失败"
+  }
 }
 
 function errorResponse(message) {
@@ -1408,7 +1464,7 @@ async function MsmoliPlusPlugin(input = {}) {
     }
     throw new Error("账号会话连续轮换，请稍后重试")
   }
-  // Tool hooks get a 55s ctx.abort; merge it with the request's own 10s timeout
+  // Tool hooks Get a 55s ctx.abort; merge it with the request's own 10s timeout
   // instead of replacing it, so a hung site read still gives up on schedule.
   const toolFetch = (signal) => (url, init = {}) => {
     if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { name: "AbortError" })
@@ -1458,6 +1514,10 @@ async function MsmoliPlusPlugin(input = {}) {
 
   return {
     config(config) {
+      // A synchronous hook has no catch above it: a null argument would throw
+      // straight out of the plugin. The host always passes an object; tolerate
+      // anything else rather than escape.
+      if (!isRecord(config)) config = {}
       if (!isRecord(config.provider)) config.provider = {}
       const previous = isRecord(config.provider[PROVIDER_ID]) ? config.provider[PROVIDER_ID] : {}
       const previousModels = isRecord(previous.models) ? previous.models : {}
@@ -1542,16 +1602,22 @@ async function MsmoliPlusPlugin(input = {}) {
             // The caller's signal may live on init or on the Request itself
             // (the SDK passes a Request); ignoring either leaks a cancelled
             // call straight through to the upstream account.
-            const callerSignals = [init.signal, reqInput instanceof Request ? reqInput.signal : null].filter((s) => s && typeof s.addEventListener === "function")
+            // Both ends are required: mergeSignals filters on addEventListener,
+            // but settleGuards removes the listener. A signal missing (or
+            // throwing on) removeEventListener used to throw from inside the
+            // outer catch — past every guard, escaping as a rejected promise.
+            const callerSignals = [init.signal, reqInput instanceof Request ? reqInput.signal : null].filter((s) => s && typeof s.addEventListener === "function" && typeof s.removeEventListener === "function")
             const alreadyAborted = () => callerSignals.some((s) => s.aborted)
             const callerSignal = mergeSignals(callerSignals)
             if (alreadyAborted()) return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
             callerSignal?.addEventListener("abort", linkAbort, { once: true })
             let timedOut = false
             const ttfbTimer = setTimeout(() => { timedOut = true; ctrl.abort() }, TTFB_MS)
+            // Called from normal returns AND from inside the catch below, so it
+            // must never throw: a throw here has no outer handler left.
             const settleGuards = () => {
               clearTimeout(ttfbTimer)
-              callerSignal?.removeEventListener("abort", linkAbort)
+              try { callerSignal?.removeEventListener?.("abort", linkAbort) } catch {}
             }
             // Everything past the URL/auth guards runs inside one outer catch.
             // A transport rejection (DNS/TLS/ECONNRESET/dead proxy) escaping as
@@ -1645,7 +1711,11 @@ async function MsmoliPlusPlugin(input = {}) {
           return { outcome: "failed", message: safeError(error, token) }
         }
       },
-      async action(getAuth, _provider, { id, signal } = {}) {
+      async action(getAuth, _provider, opts = {}) {
+        // `= {}` only catches undefined; a null third argument would fail the
+        // destructuring before any try. Every other hook returns an object on
+        // failure, so this one must not reject over its own arguments.
+        const { id, signal } = opts ?? {}
         if (id !== "checkin") return { message: "未知操作" }
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { message: safeError(error) } }
@@ -1692,13 +1762,13 @@ async function MsmoliPlusPlugin(input = {}) {
           // concurrent status call re-read the old token and falsely report it dead.
           const data = await lockAndRefresh(getAuth, token, async (fresh) => {
             try {
-              const d = await readSiteData(fresh, toolFetch(ctx.abort))
-              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh, fetch, ctx.abort)
+              const d = await readSiteData(fresh, toolFetch(ctx?.abort))
+              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh, fetch, ctx?.abort)
               return d
             } catch (e) {
               // Same asymmetry fix as usage: a rotation that landed before the
               // failing step must be persisted inside the lock, not lost.
-              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh, fetch, ctx.abort).catch(() => {})
+              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh, fetch, ctx?.abort).catch(() => {})
               throw e
             }
           })
@@ -1711,7 +1781,7 @@ async function MsmoliPlusPlugin(input = {}) {
         args: { type: "object", properties: {}, additionalProperties: false },
         async execute(_args, ctx = {}) {
           let catalog
-          try { catalog = await cachedCatalog(toolFetch(ctx.abort)) } catch (error) {
+          try { catalog = await cachedCatalog(toolFetch(ctx?.abort)) } catch (error) {
             // A cancelled call must reject; only a real outage may answer from the floor.
             if (isAbort(error)) throw error
             // Answering from the built-in floor is a degraded read, not the live
@@ -1737,11 +1807,11 @@ async function MsmoliPlusPlugin(input = {}) {
           const auth = readStoredAuth()
           const token = auth?.key ?? ""
           if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
-          const sigFetch = toolFetch(ctx.abort)
+          const sigFetch = toolFetch(ctx?.abort)
           // Re-read the stored record inside the lock: a rotation that landed
           // while this call waited must be picked up, not ignored.
           const getAuth = async () => readStoredAuth() ?? auth
-          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, sigFetch, ctx.abort))
+          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, sigFetch, ctx?.abort))
           return { outcome: result.outcome, message: result.message }
         },
       },
