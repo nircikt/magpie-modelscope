@@ -68,15 +68,9 @@ ok("unknown context stays 0 (no guess)", T.modelEntry("unknown/Model").limit.con
 ok("five-class capability booleans", typeof T.modelEntry(T.DEFAULT_MODEL).capabilities.input.image === "boolean")
 ok("both top-level tool spellings (dynamic toolcall / static tool_call)", T.modelEntry(T.DEFAULT_MODEL).toolcall === true && T.modelEntry(T.DEFAULT_MODEL).tool_call === true)
 
-console.log("tool hooks:")
-ok("tool object present", !!plugin.tool && typeof plugin.tool === "object")
-let toolsOk = true
-for (const [name, t] of Object.entries(plugin.tool || {})) {
-  if (!/^[A-Za-z0-9_-]{1,48}$/.test(name)) toolsOk = false
-  if (t.args?.type !== "object" || t.args?.additionalProperties !== false || typeof t.execute !== "function") toolsOk = false
-}
-ok("tool names + JSON Schema args + execute", toolsOk)
-ok("status/models/checkin tools present", ["modelscope_status", "modelscope_models", "modelscope_checkin"].every((n) => typeof plugin.tool?.[n]?.execute === "function"))
+console.log("agent surface:")
+ok("no agent tool hooks exposed", plugin.tool === undefined && !("tool" in plugin))
+ok("no MCP declarations in the plugin object", !Object.keys(plugin).some((k) => /mcp/i.test(k)))
 
 console.log("manifest:")
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))

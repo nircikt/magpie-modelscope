@@ -158,7 +158,7 @@ const numeric = (x) => {
 }
 const money = (x) => Number(Number(x).toFixed(2))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-// Pacing must be interruptible: a cancelled tool call cannot sit inside the
+// Pacing must be interruptible: a cancelled checkin/action run cannot sit inside the
 // per-account lock for another 12s of like pacing.
 function sleepUnlessAborted(ms, signal) {
   if (!signal) return sleep(ms)
@@ -416,7 +416,7 @@ function markStarred(token, ids) {
   }
 }
 
-// Read this plugin's own stored auth record for tool hooks (no separate login).
+// Read this plugin's own stored auth record (used by readStoredToken).
 // Prefers the msmoli-plus account entry; falls back to any ms- key in the file.
 // Returning the whole record (not just the key) lets a rotated token be merged
 // back without dropping the other fields the host stored on the account.
@@ -425,7 +425,7 @@ function readStoredAuth() {
     const file = String(process.env.MODELSCOPE_AUTH_FILE ?? "").trim() || path.join(homedir(), ".config", "magpie", "plugin-auth.json")
     const raw = JSON.parse(readFileSync(file, "utf8"))
     // Same normalization as tokenOf: a pasted key with a trailing newline must
-    // not make the tool hooks report "未登录" while chat and usage work.
+    // not make the readers report "未登录" while chat and usage work.
     const valid = (rec) => isRecord(rec) && typeof rec.key === "string" && TOKEN_SHAPE.test(rec.key.trim())
     const normalized = (rec) => ({ ...rec, key: rec.key.trim() })
     if (!isRecord(raw)) return null
@@ -1483,9 +1483,9 @@ async function MsmoliPlusPlugin(input = {}) {
       }
       if (signal?.aborted) return false
       if (rejectedAll) return false
-      // Cross-account defence applies only to an injected transport (a tool or
-      // test fetch that can distinguish tokens). The ambient fetch used by the
-      // card/usage path is deliberately exempt: behind a rewriting proxy it
+      // Cross-account defence applies only to an injected transport (a
+      // test-injected fetch that can distinguish tokens). The ambient fetch used
+      // by every shipped hook is deliberately exempt: behind a rewriting proxy it
       // answers both tokens identically, which must not sign out a healthy
       // account. Cancellation and expected guards still apply to every path.
       if (expected && fetchImpl !== fetch && !await confirmSpentToken(expected, candidate, fetchImpl, signal)) return false
@@ -1525,13 +1525,6 @@ async function MsmoliPlusPlugin(input = {}) {
       current = step.hop
     }
     throw new Error("账号会话连续轮换，请稍后重试")
-  }
-  // Tool hooks Get a 55s ctx.abort; merge it with the request's own 10s timeout
-  // instead of replacing it, so a hung site read still gives up on schedule.
-  const toolFetch = (signal) => (url, init = {}) => {
-    if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { name: "AbortError" })
-    const merged = mergeSignals([init.signal, signal])
-    return fetch(url, { ...init, ...(merged ? { signal: merged } : {}) })
   }
   // Shared sign-in + like core, used by both the daily checkin hook and the
   // card action so they behave identically and share the per-account lock.
@@ -1825,75 +1818,6 @@ async function MsmoliPlusPlugin(input = {}) {
           const fallback = error?.fallback || liveFallback()
           return Object.assign(fallback, { [FELL_BACK]: true })
         }
-      },
-    },
-    // Same-package tool hooks (no separate tools package). They reuse this
-    // plugin's stored login; ctx.abort (55s host limit) is threaded into fetch.
-    tool: {
-      modelscope_status: {
-        description: "查询 ModelScope 魔粒余额、今日收支与喜欢/签到任务剩余次数。",
-        args: { type: "object", properties: {}, additionalProperties: false },
-        async execute(_args, ctx = {}) {
-          const auth = readStoredAuth()
-          const token = auth?.key ?? ""
-          if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
-          const getAuth = async () => readStoredAuth() ?? auth
-          // Persist inside the lock: releasing it before the writeback lets a
-          // concurrent status call re-read the old token and falsely report it dead.
-          const data = await lockAndRefresh(getAuth, token, async (fresh) => {
-            try {
-              const d = await readSiteData(fresh, toolFetch(ctx?.abort), ctx?.abort ?? null)
-              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh, fetch, ctx?.abort)
-              return d
-            } catch (e) {
-              // Same asymmetry fix as usage: a rotation that landed before the
-              // failing step must be persisted inside the lock, not lost.
-              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh, fetch, ctx?.abort).catch(() => {})
-              throw e
-            }
-          })
-          const { rotated: _rotated, ...usage } = data
-          return { balance: usage.balance ?? null, plan: usage.plan ?? null, user: usage.user ?? null, windows: usage.windows ?? [] }
-        },
-      },
-      modelscope_models: {
-        description: "列出 ModelScope 当前可用模型及其上下文长度、是否支持思考与工具调用。",
-        args: { type: "object", properties: {}, additionalProperties: false },
-        async execute(_args, ctx = {}) {
-          let catalog
-          try { catalog = await cachedCatalog(toolFetch(ctx?.abort)) } catch (error) {
-            // A cancelled call must reject; only a real outage may answer from the floor.
-            if (isAbort(error)) throw error
-            // Answering from the built-in floor is a degraded read, not the live
-            // catalogue: without the mark the agent would report a failed fetch
-            // as "these are all the models the site offers".
-            catalog = Object.assign(liveFallback(), { [FELL_BACK]: true })
-          }
-          return {
-            ...(catalog[FELL_BACK] ? { degraded: true, note: "目录读取失败，以下为内置实测清单，不代表站点当前全量可用模型。" } : {}),
-            models: Object.values(catalog).map((m) => ({
-              id: m.id, context: m.limit?.context || 0,
-              reasoning: !!m.capabilities?.reasoning, toolcall: !!m.capabilities?.toolcall,
-              // Same source as the picker badge; omitted when the vendor never published one.
-              ...(Number.isFinite(m.rate) ? { rate: m.rate, magicube_per_call: m.rate } : {}),
-            })),
-          }
-        },
-      },
-      modelscope_checkin: {
-        description: "立即执行 ModelScope 每日签到与自动喜欢任务（消耗当日喜欢次数，赚取魔粒）。",
-        args: { type: "object", properties: {}, additionalProperties: false },
-        async execute(_args, ctx = {}) {
-          const auth = readStoredAuth()
-          const token = auth?.key ?? ""
-          if (!token) throw Object.assign(new Error("未登录：请先在 magpie 配置 ModelScope ms- 访问令牌"), { status: 400 })
-          const sigFetch = toolFetch(ctx?.abort)
-          // Re-read the stored record inside the lock: a rotation that landed
-          // while this call waited must be picked up, not ignored.
-          const getAuth = async () => readStoredAuth() ?? auth
-          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, sigFetch, ctx?.abort))
-          return { outcome: result.outcome, message: result.message }
-        },
       },
     },
   }

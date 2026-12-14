@@ -66,9 +66,13 @@ node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生
 
 140 项单元测试 + 36 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。
 
-> 上面的测试/自检数量是基线说明；当前实际为 **186 项单元测试 + 38 项交付自检**，以 `npm test`、`npm run check` 的输出为准。
+> 上面的测试/自检数量是基线说明；当前实际为 **186 项单元测试 + 37 项交付自检**，以 `npm test`、`npm run check` 的输出为准。
+>
+> 插件**不向智能体暴露任何工具**（无 `tool` 钩子、无 MCP server/client/工具桥）：能力只通过 magpie 的宿主钩子（用量卡片、签到、卡片动作、模型 provider）提供。
 
 ## 变更记录
+
+- **0.3.28**：按要求彻底移除对智能体暴露的工具面（即插件卡片上「给智能体的工具」一行）。删除 `index.mjs` 的整个 `tool` 钩子块（`modelscope_status` / `modelscope_models` / `modelscope_checkin`）与只服务于它的 `toolFetch` 包装；插件现在只保留 `config` / `auth`（usage、checkin、action、loader）/ `provider.models` 三类宿主钩子，`plugin.tool === undefined`，magpie 卡片不再列出任何智能体工具，也不再有任何 MCP 面。签到、自动喜欢、用量卡片、模型调用全部走原有宿主钩子，功能不减。测试同步改写：原先借工具钩子验证的轮换锁内写回、失败路径保留轮换、取消不续跑、目录降级标注、倍率与能力位一致性，全部改由 `auth.usage` / `auth.action` / `provider.models` 等价覆盖；新增「不暴露 tool 钩子」契约断言（测试 + 自检各一）。跨账号探针只在注入式传输上生效（工具路径已删），改为如实钉住 ambient 传输的豁免语义，`confirmSpentToken` 的单元覆盖保留。186 项测试全绿，37 项自检全绿。
 
 - **0.3.27**：按用户要求精简 MCP 面。插件本体从未包含 MCP server/client/工具桥（`index.mjs` 只有 auth/usage/checkin/action/provider.models/tool 六类钩子，`package.json` 只声明 `magpie.icon`），唯一的 MCP 面是任务清单页里的「发布 MCP / Skill 并真实获得使用」卡片（`data-key="mcp-skill-impact"`，50 / 项）。该卡片已从 `tasks.html` 删除，任务清单由 14 项变为 13 项，计数与进度条按 `cards.length` 自适应，无需改脚本。`research/earn-rules.json` 保留上游 `opensource_mcp_influence` 原始记录——那是站点规则的取证快照（非 shipped 功能），删掉会让研究记录失真。186 项测试全绿，38 项自检全绿。
 

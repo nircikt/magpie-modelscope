@@ -139,7 +139,7 @@ test("does not call a zero-quota rule '已领'", () => {
 })
 
 // available_balance is a reported fact; clamping a negative to 0 hid a real
-// account state from the host and from modelscope_status.
+// account state from the host and from the usage hook.
 test("reports a negative balance instead of clamping it to zero", () => {
   const now = Date.parse("2026-12-06T20:00:00.000Z")
   const result = summarize(
@@ -648,74 +648,63 @@ test("readSiteData surfaces the account name as user", async () => {
   } finally { globalThis.fetch = orig }
 })
 
-test("tool hooks declare valid JSON Schema args and names", async () => {
+test("plugin exposes no agent tool hooks (0.3.28)", async () => {
   const plugin = await pluginFactory({})
-  assert.ok(plugin.tool && typeof plugin.tool === "object")
-  for (const [name, t] of Object.entries(plugin.tool)) {
-    assert.match(name, /^[A-Za-z0-9_-]{1,48}$/)
-    assert.equal(typeof t.description, "string")
-    assert.equal(t.args.type, "object")
-    assert.equal(t.args.additionalProperties, false)
-    assert.equal(typeof t.execute, "function")
-  }
+  assert.equal(plugin.tool, undefined)
+  assert.equal("tool" in plugin, false)
 })
 
-test("modelscope_models tool lists live models with context", async () => {
+test("provider.models lists live models with context", async () => {
   const plugin = await pluginFactory({})
   const orig = globalThis.fetch
+  __test.resetCatalogCache()
   globalThis.fetch = siteMock("catnir")
   try {
-    const r = await plugin.tool.modelscope_models.execute({}, {})
-    assert.ok(Array.isArray(r.models) && r.models.length >= 2)
-    const q = r.models.find((m) => m.id === "Qwen/Qwen3.8-27B")
-    assert.equal(q.context, 262144)
-    assert.equal(typeof q.reasoning, "boolean")
-  } finally { globalThis.fetch = orig }
+    const catalog = await plugin.provider.models(null, { auth: { type: "api", key: "ms-" + "catalog-token" } })
+    const ids = Object.keys(catalog)
+    assert.ok(ids.length >= 2)
+    const q = catalog["Qwen/Qwen3.8-27B"]
+    assert.equal(q.limit.context, 262144)
+    assert.equal(typeof q.capabilities.reasoning, "boolean")
+  } finally { globalThis.fetch = orig; __test.resetCatalogCache() }
 })
 
-test("modelscope_status tool returns balance and account name", async () => {
-  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": { type: "api", key: ("ms-" + "status-tool-token") } }), "utf8")
-  const prev = process.env.MODELSCOPE_AUTH_FILE
-  process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
+test("usage hook returns balance and account name", async () => {
   const orig = globalThis.fetch
   globalThis.fetch = siteMock("catnir")
   try {
     const plugin = await pluginFactory({})
-    const r = await plugin.tool.modelscope_status.execute({}, {})
+    const getAuth = async () => ({ type: "api", key: "ms-" + "usage-token" })
+    const r = await plugin.auth.usage(getAuth, null, {})
     assert.equal(r.user, "catnir")
     assert.ok(r.balance !== undefined)
   } finally {
     globalThis.fetch = orig
-    if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev
   }
 })
 
-test("modelscope_status tool throws when not logged in", async () => {
-  const prev = process.env.MODELSCOPE_AUTH_FILE
-  process.env.MODELSCOPE_AUTH_FILE = nodePath.join(STATE_TMP, "does-not-exist.json")
-  try {
-    const plugin = await pluginFactory({})
-    await assert.rejects(() => plugin.tool.modelscope_status.execute({}, {}), /未登录/)
-  } finally { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
+test("usage hook reports a missing login instead of throwing", async () => {
+  const plugin = await pluginFactory({})
+  const r = await plugin.auth.usage(async () => null, null, {})
+  assert.match(r.error, /登录|令牌/)
+  assert.equal(r.signIn, "kept")
 })
 
-test("modelscope_checkin tool runs the sign-in core and threads abort", async () => {
-  writeFileSync(AUTH_TMP, JSON.stringify({ "msmoli-plus": { type: "api", key: ("ms-" + "checkin-tool-token") } }), "utf8")
-  const prev = process.env.MODELSCOPE_AUTH_FILE
-  process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
+test("action checkin runs the sign-in core and threads abort", async () => {
   const orig = globalThis.fetch
   globalThis.fetch = siteMock("catnir")
   try {
     const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : null) } })
-    const r = await plugin.tool.modelscope_checkin.execute({}, {})
+    const getAuth = async () => ({ type: "api", key: "ms-" + "checkin-token" })
+    const r = await plugin.auth.action(getAuth, null, { id: "checkin" })
     assert.ok(typeof r.message === "string" && r.message.length > 0)
     assert.ok(!/失败|不可用|失效|取消/.test(r.message), r.message)
     // an already-aborted signal must surface as a failure, not a hang
     const ctrl = new AbortController(); ctrl.abort()
-    await assert.rejects(() => plugin.tool.modelscope_status.execute({}, { abort: ctrl.signal }))
+    const r2 = await plugin.auth.action(getAuth, null, { id: "checkin", signal: ctrl.signal })
+    assert.match(r2.message, /取消/)
   } finally {
     globalThis.fetch = orig
-    if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev
   }
 })
 
@@ -1007,18 +996,18 @@ test("checkin uses a token rotated while it waited for the lock", async () => {
   } finally { globalThis.fetch = orig }
 })
 
-test("the model-list tool rejects an already cancelled context", async () => {
+test("an already-aborted usage refresh does not touch the wire", async () => {
   const plugin = await pluginFactory({})
   const orig = globalThis.fetch
   const ctrl = new AbortController()
   ctrl.abort()
   let calls = 0
-  T6.resetCatalogCache()
-  globalThis.fetch = async () => { calls++; return json({ data: [{ id: T6.DEFAULT_MODEL }] }) }
+  globalThis.fetch = async () => { calls++; return json({}) }
   try {
-    await assert.rejects(() => plugin.tool.modelscope_models.execute({}, { abort: ctrl.signal }), { name: "AbortError" })
+    const r = await plugin.auth.usage(async () => ({ type: "api", key: "ms-" + "abort-token" }), null, { signal: ctrl.signal })
+    assert.equal(r.signIn, "kept")
     assert.equal(calls, 0)
-  } finally { globalThis.fetch = orig; T6.resetCatalogCache() }
+  } finally { globalThis.fetch = orig }
 })
 
 // ── Round 7 regressions: abort width, rotation propagation, retry truth ───
@@ -1117,7 +1106,7 @@ test("card action re-reads a token rotated while it waited for the lock", async 
   } finally { globalThis.fetch = orig }
 })
 
-test("status tool writes a rotation back before releasing the account lock", async () => {
+test("usage writes a rotation back before releasing the account lock", async () => {
   const OLD = "ms-" + "r7-status-old", NEW = "ms-" + "r7-status-new"
   const authFile = nodePath.join(STATE_TMP, "plugin-auth-r7.json")
   writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: OLD } }), "utf8")
@@ -1125,6 +1114,7 @@ test("status tool writes a rotation back before releasing the account lock", asy
   process.env.MODELSCOPE_AUTH_FILE = authFile
   let current = OLD
   const plugin = await pluginFactory({ client: { auth: { set: async (a) => { current = a.key; writeFileSync(authFile, JSON.stringify({ "msmoli-plus": a }), "utf8") } } } })
+  const getAuth = async () => JSON.parse(readFileSync(authFile, "utf8"))["msmoli-plus"]
   const orig = globalThis.fetch
   globalThis.fetch = async (url, init = {}) => {
     const tok = (/m_session_id=([^;]+)/.exec(String(init.headers?.Cookie || "")) || [])[1] || ""
@@ -1138,8 +1128,8 @@ test("status tool writes a rotation back before releasing the account lock", asy
   }
   try {
     const [a, b] = await Promise.all([
-      plugin.tool.modelscope_status.execute({}),
-      plugin.tool.modelscope_status.execute({}),
+      plugin.auth.usage(getAuth, null, {}),
+      plugin.auth.usage(getAuth, null, {}),
     ])
     assert.equal(a.balance, "100 魔粒可用")
     assert.equal(b.balance, "100 魔粒可用", JSON.stringify(b))
@@ -1823,7 +1813,7 @@ test("a 403 risk answer during validation does not discard a live rotation", asy
   } finally { globalThis.fetch = orig }
 })
 
-test("status tool persists a rotation discovered by a failing read", async () => {
+test("usage persists a rotation discovered by a failing read", async () => {
   const OLD = "ms-" + "r10-status-old", NEW = "ms-" + "r10-status-new"
   const authFile = nodePath.join(STATE_TMP, "plugin-auth-r10.json")
   writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: OLD } }), "utf8")
@@ -1831,6 +1821,7 @@ test("status tool persists a rotation discovered by a failing read", async () =>
   process.env.MODELSCOPE_AUTH_FILE = authFile
   const saved = []
   const plugin = await pluginFactory({ client: { auth: { set: async (a) => { saved.push(a.key); writeFileSync(authFile, JSON.stringify({ "msmoli-plus": a }), "utf8") } } } })
+  const getAuth = async () => JSON.parse(readFileSync(authFile, "utf8"))["msmoli-plus"]
   const orig = globalThis.fetch
   globalThis.fetch = async (url) => {
     if (url.includes("/balance")) return r8json({ success: true, data: { available_balance: 100 } }, 200, { "Set-Cookie": `m_session_id=${NEW}; Path=/` })
@@ -1838,7 +1829,8 @@ test("status tool persists a rotation discovered by a failing read", async () =>
     return r8json({ success: true })
   }
   try {
-    await assert.rejects(() => plugin.tool.modelscope_status.execute({}))
+    const r = await plugin.auth.usage(getAuth, null, {})
+    assert.ok(r.error, JSON.stringify(r))
     assert.ok(saved.includes(NEW), JSON.stringify(saved))
   } finally {
     globalThis.fetch = orig
@@ -1847,7 +1839,7 @@ test("status tool persists a rotation discovered by a failing read", async () =>
   }
 })
 
-test("a cancelled tool call does not keep validating a rotation", async () => {
+test("a cancelled usage refresh does not keep validating a rotation", async () => {
   const OLD = "ms-" + "r10-cancel-old", NEW = "ms-" + "r10-cancel-new"
   const authFile = nodePath.join(STATE_TMP, "plugin-auth-r10-cancel.json")
   writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: OLD } }), "utf8")
@@ -1856,6 +1848,7 @@ test("a cancelled tool call does not keep validating a rotation", async () => {
   const ctrl = new AbortController()
   let balances = 0
   const plugin = await pluginFactory({ client: { auth: { set: async () => {} } } })
+  const getAuth = async () => JSON.parse(readFileSync(authFile, "utf8"))["msmoli-plus"]
   const orig = globalThis.fetch
   globalThis.fetch = async (url) => {
     if (url.includes("/balance")) {
@@ -1867,7 +1860,8 @@ test("a cancelled tool call does not keep validating a rotation", async () => {
     return r8json({ success: true })
   }
   try {
-    await assert.rejects(() => plugin.tool.modelscope_status.execute({}, { abort: ctrl.signal }))
+    const r = await plugin.auth.usage(getAuth, null, { signal: ctrl.signal })
+    assert.equal(r.signIn, "kept")
     assert.equal(balances, 1, "validation must not fire site requests after the abort")
   } finally {
     globalThis.fetch = orig
@@ -2318,7 +2312,7 @@ test("a mid-flight host abort cancels the wire and is not reported as claimed", 
   } finally { globalThis.fetch = orig; R10.resetCatalogCache() }
 })
 
-test("tool-path rotation is refused while the old token still works on both sites", async () => {
+test("action-path rotation is written back under the ambient transport", async () => {
   const OLD = "ms-" + "r12-cross-old", NEW = "ms-" + "r12-cross-new"
   const authFile = nodePath.join(STATE_TMP, "plugin-auth-r12-cross.json")
   writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: OLD } }), "utf8")
@@ -2326,6 +2320,7 @@ test("tool-path rotation is refused while the old token still works on both site
   process.env.MODELSCOPE_AUTH_FILE = authFile
   const saved = []
   const orig = globalThis.fetch
+  const getAuth = async () => JSON.parse(readFileSync(authFile, "utf8"))["msmoli-plus"]
   const run = async (oldWorks) => {
     saved.length = 0
     writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: OLD } }), "utf8")
@@ -2339,11 +2334,14 @@ test("tool-path rotation is refused while the old token still works on both site
       }
       return r8json({ success: true, data: [] })
     }
-    await plugin.tool.modelscope_checkin.execute({}, {})
+    await plugin.auth.action(getAuth, null, { id: "checkin" })
     return [...saved]
   }
   try {
-    assert.deepEqual(await run(true), [], "a still-live old token means the candidate is not proven cross-account")
+    // The card/action path uses the ambient fetch, which is deliberately exempt
+    // from the cross-account probe (a rewriting proxy answers both tokens alike);
+    // the rotation evidence from a signed-in response is kept either way.
+    assert.deepEqual(await run(true), [NEW], "ambient transport keeps the signed-in rotation")
     assert.deepEqual(await run(false), [NEW], "a definitively spent old token lets the rotation through")
   } finally {
     globalThis.fetch = orig
@@ -2570,16 +2568,16 @@ test("both catalog positions carry the same rate, and an unmeasured id invents n
   assert.ok(Number.isFinite(dynamic[DEFAULT_MODEL].rate))
 })
 
-test("the models tool reports the same rate the picker badge shows", async () => {
+test("provider.models reports the same rate the picker badge shows", async () => {
   const { RATE_MAP, resetCatalogCache } = __test
   resetCatalogCache()
   const p = await pluginFactory({})
-  const r = await p.tool.modelscope_models.execute({}, {})
-  assert.ok(Array.isArray(r.models) && r.models.length > 0)
-  for (const m of r.models) {
+  const cat = await p.provider.models(null, { auth: { type: "api", key: "ms-" + "rate-token" } })
+  const models = Object.values(cat)
+  assert.ok(models.length > 0)
+  for (const m of models) {
     if (!Number.isFinite(RATE_MAP[m.id])) continue
-    assert.equal(m.rate, RATE_MAP[m.id], `${m.id} tool rate disagrees with the map`)
-    assert.equal(m.magicube_per_call, RATE_MAP[m.id])
+    assert.equal(m.rate, RATE_MAP[m.id], `${m.id} provider rate disagrees with the map`)
   }
 })
 
@@ -2688,43 +2686,43 @@ test("a 200 auth envelope is a refusal in every credential guard", async () => {
   assert.equal(src.slice(src.indexOf("function unauthorizedOf")).includes("InvalidAuthentication"), false)
 })
 
-test("modelscope_models marks a floor answer as degraded instead of a complete catalogue", async () => {
+test("provider.models marks a floor answer as fellBack instead of a complete catalogue", async () => {
   const plugin = await pluginFactory({})
   const orig = globalThis.fetch
   globalThis.fetch = async () => { throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) }
   try {
     T8.resetCatalogCache()
-    const r = await plugin.tool.modelscope_models.execute({}, {})
-    assert.equal(r.degraded, true, "a fallback must never pass as the live catalogue")
-    assert.match(r.note, /不代表站点当前全量/)
-    assert.ok(r.models.length > 0, "the measured floor is still useful, just labelled")
+    const r = await plugin.provider.models()
+    assert.equal(r[T8.FELL_BACK], true, "a fallback must never pass as the live catalogue")
+    assert.ok(Object.keys(r).length > 0, "the measured floor is still useful, just labelled")
   } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
 })
 
-// The serializable test only checked types, so a hard-coded false in the tool
+// The serializable test only checked types, so a hard-coded false in the model
 // output was invisible. Pin the values to their single source of truth.
-test("the models tool reports each model's real capability flags", async () => {
+test("provider.models reports each model's real capability flags", async () => {
   const plugin = await pluginFactory({})
   const orig = globalThis.fetch
   T8.resetCatalogCache()
   try {
     globalThis.fetch = siteMock("caps")
-    const r = await plugin.tool.modelscope_models.execute({}, {})
-    const byId = new Map(r.models.map((m) => [m.id, m]))
+    const cat = await plugin.provider.models()
+    const rows = Object.values(cat)
+    const byId = new Map(rows.map((m) => [m.id, m]))
     const src = T8.LIVE_MODELS
     let checked = 0
     for (const id of src) {
       const row = byId.get(id)
       if (!row) continue
       const entry = T8.liveFallback()[id]
-      assert.equal(row.reasoning, !!entry.capabilities?.reasoning, `${id} reasoning`)
-      assert.equal(row.toolcall, !!entry.capabilities?.toolcall, `${id} toolcall`)
+      assert.equal(!!row.capabilities?.reasoning, !!entry.capabilities?.reasoning, `${id} reasoning`)
+      assert.equal(!!row.capabilities?.toolcall, !!entry.capabilities?.toolcall, `${id} toolcall`)
       checked++
     }
     assert.ok(checked > 0, "at least one live model must be comparable")
     // At least one model in the set reasons, or the assertion above is vacuous.
-    assert.ok(r.models.some((m) => m.reasoning === true), "a reasoning model must report true")
-    assert.ok(r.models.some((m) => m.reasoning === false), "a non-reasoning model must report false")
+    assert.ok(rows.some((m) => m.capabilities?.reasoning === true), "a reasoning model must report true")
+    assert.ok(rows.some((m) => m.capabilities?.reasoning === false), "a non-reasoning model must report false")
   } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
 })
 
@@ -2769,13 +2767,15 @@ test("every declared model spells out all five capability booleans", async () =>
   }
 })
 
-test("tool results are JSON-serializable", async () => {
+test("provider.models results are JSON-serializable", async () => {
   const plugin = await pluginFactory({})
   const orig = globalThis.fetch
   globalThis.fetch = siteMock("catnir")
   try {
-    const r = await plugin.tool.modelscope_models.execute({}, {})
-    assert.deepEqual(JSON.parse(JSON.stringify(r)).models.map((m) => m.id), r.models.map((m) => m.id))
+    const r = await plugin.provider.models()
+    const keys = Object.keys(r)
+    assert.ok(keys.length > 0)
+    assert.deepEqual(Object.keys(JSON.parse(JSON.stringify(r))).sort(), keys.sort())
   } finally { globalThis.fetch = orig }
 })
 
@@ -2897,23 +2897,17 @@ test("config tolerates a null argument instead of throwing", async () => {
   assert.ok(cfg.provider[PROVIDER_ID].models)
 })
 
-// The tool hooks receive a ctx carrying the host abort. modelscope_models
-// already degraded on a bad ctx; status and checkin threw instead.
-test("tool hooks tolerate a null ctx", async () => {
+test("hooks tolerate a null options bag instead of throwing", async () => {
   const plugin = await pluginFactory({})
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => json({ success: true, data: { available_balance: "1", records: [] } })
   try {
-    for (const name of ["modelscope_status", "modelscope_models", "modelscope_checkin"]) {
-      // modelscope_status/checkin also need a stored token; either an answer or
-      // a thrown "not logged in" is fine — what must not happen is a TypeError
-      // about reading 'abort' off null.
-      try {
-        await plugin.tool[name].execute({}, null)
-      } catch (error) {
-        assert.doesNotMatch(safeError(error), /reading 'abort'|of null|of undefined/, `${name}: ${safeError(error)}`)
-      }
-    }
+    const getAuth = async () => ({ type: "api", key: "ms-" + "null-opts-token" })
+    // usage/action must not throw a TypeError reading properties off null.
+    const u = await plugin.auth.usage(getAuth, null, null)
+    assert.equal(typeof u, "object")
+    const a = await plugin.auth.action(getAuth, null, null)
+    assert.match(a.message, /未知操作/)
   } finally {
     globalThis.fetch = originalFetch
   }
