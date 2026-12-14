@@ -255,19 +255,28 @@ function idleWatchSSE(body, idleMs, onIdle) {
 function mergeSignals(signals) {
   const live = signals.filter((s) => s && typeof s.addEventListener === "function")
   if (live.length <= 1) return live[0] ?? null
-  if (typeof AbortSignal.any === "function") return AbortSignal.any(live)
+  // AbortSignal.any brand-checks its argument list (WebIDL), so any value that
+  // is merely signal-shaped — a polyfill, a host wrapper, a cross-realm signal —
+  // makes it throw TypeError. This call sits in loader.fetch OUTSIDE the outer
+  // try, so a throw there leaves as a rejected promise and takes the host down.
+  // Fall back to the hand-rolled merge instead: it only needs the three members
+  // the filter above already verified.
+  if (typeof AbortSignal.any === "function") {
+    try { return AbortSignal.any(live) } catch {}
+  }
   const ctrl = new AbortController()
   const attached = []
   const onAbort = () => ctrl.abort()
   for (const s of live) {
     if (s.aborted) { ctrl.abort(); break }
-    s.addEventListener("abort", onAbort, { once: true })
-    attached.push(s)
+    try { s.addEventListener("abort", onAbort, { once: true }); attached.push(s) } catch {}
   }
   // The caller's signal outlives this request: drop our listeners once the
   // merged controller has fired, or a reused signal accumulates one per call.
+  // This runs inside an abort listener, so a throwing removeEventListener would
+  // surface as an uncaught exception rather than a handled error.
   ctrl.signal.addEventListener("abort", () => {
-    for (const s of attached) s.removeEventListener("abort", onAbort)
+    for (const s of attached) { try { s.removeEventListener("abort", onAbort) } catch {} }
   }, { once: true })
   return ctrl.signal
 }
@@ -516,7 +525,20 @@ function cookieJarFrom(token) {
   }
 }
 
+// A cancelled read must stop the call, not start it. The merged signal below
+// covers the fetch itself, but the body loop and the parse after it run with no
+// signal at all — and this reader is called in sequence (balance → login/info →
+// ledger pages → rules), so a dead caller signal used to pay for every one of
+// those requests before the first abort could be observed.
+function cancelledError() {
+  return Object.assign(new Error("请求已取消"), { name: "AbortError", cancelled: true })
+}
+// Callers that sweep several sites (readSiteData) answer from whichever site
+// worked, so a cancelled one must not be retried as if it were an outage.
+const isCancelled = (error) => error?.cancelled === true || isAbort(error)
+
 async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = fetch, allowSession = false, signal = null } = {}) {
+  if (signal?.aborted) throw cancelledError()
   const url = `${site}${path}`
   const headers = {
     Accept: "application/json",
@@ -549,7 +571,17 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
     if (/unexpected redirect/i.test(String(error?.cause?.message || ""))) {
       throw new Error("站点重定向到别处（通常是登录跳转），已拒绝跟随")
     }
+    // Name the cancellation. An abort reaches the caller as whatever the fetch
+    // implementation produced (DOMException, a bare Error, a wrapper), and a
+    // sweeper that only recognises the DOM name would keep walking sites.
+    if (signal?.aborted) throw cancelledError()
     throw error
+  }
+  if (signal?.aborted) {
+    // The headers may already be in hand: release the socket instead of holding
+    // a checked-out connection for a caller that is gone.
+    await response.body?.cancel?.().catch(() => {})
+    throw cancelledError()
   }
   const length = Number(response.headers?.get?.("content-length") ?? NaN)
   // Same wire discipline as the chunked path: a declared-oversized body must be
@@ -574,6 +606,8 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
+      // res.body's reader ignores the fetch signal once the response exists.
+      if (signal?.aborted) { await reader.cancel().catch(() => {}); throw cancelledError() }
       bytes += value?.byteLength ?? 0
       if (bytes > MAX_BODY) { await reader.cancel().catch(() => {}); throw new Error("响应过大") }
       text += dec.decode(value, { stream: true })
@@ -864,7 +898,7 @@ const rowKeyOf = (row) => {
 // no id): those are two real grants and must both be counted.
 const isFallbackKey = (key) => key.startsWith("row:")
 
-async function readLedger(site, jar, first, fetchImpl) {
+async function readLedger(site, jar, first, fetchImpl, signal = null) {
   const firstData = pageData(first)
   const seen = new Map()
   const records = []
@@ -889,7 +923,7 @@ async function readLedger(site, jar, first, fetchImpl) {
   while (lastRaw >= pageSize && (total === null || records.length < total)) {
     if (page >= MAX_PAGES) { partial = true; break }
     page++
-    const next = await requestJson(site, jar, `${LEDGER_PATH}?page=${page}&page_size=${pageSize}`, { fetchImpl })
+    const next = await requestJson(site, jar, `${LEDGER_PATH}?page=${page}&page_size=${pageSize}`, { fetchImpl, signal })
     const nextData = pageData(next)
     lastRaw = nextData.records.length
     if (lastRaw === 0) break
@@ -1178,9 +1212,16 @@ async function runTasks(site, jar, opts, fetchImpl) {
 
   if (dailyAfter !== null && dailyBefore !== null) {
     const gain = Math.max(0, dailyAfter - dailyBefore)
+    // "此前已到账" must rest on the LOGIN rule itself, not on the aggregate.
+    // dailyKeys also holds aliyun_bindlogin, so a run where the Aliyun grant was
+    // paid but today's login grant never landed gives before>0 and gain===0 —
+    // and "此前已到账" told the user the login reward was there while outcome
+    // "claimed" stopped the host from retrying. Zero gain proves only "nothing
+    // new today"; name the login rule when claiming it was already paid.
+    const activeEarned = earnedOf(after?.get("daily_active"))
     if (gain > 0) parts.push(`今日登录奖励到账 ${money(gain)} 魔粒`)
-    else if (dailyBefore > 0) parts.push("今日登录奖励此前已到账")
-    else parts.push("登录已触达，奖励以官网发放记录为准")
+    else if (activeEarned !== null && activeEarned > 0) parts.push("今日登录奖励此前已到账")
+    else parts.push("登录已触达，今日无新增入账（以官网发放记录为准）")
   } else {
     parts.push("登录已触达，奖励以官网发放记录为准")
   }
@@ -1249,33 +1290,47 @@ function nameFromInfo(body) {
   const n = d.Name || d.NickName || d.FullName
   return typeof n === "string" && n.trim() ? n.trim() : ""
 }
-async function readUserName(site, jar, token, fetchImpl, infoBody) {
+// The last parameter is an options bag, not a bare signal: readSiteData passes
+// `{ signal }` so this stays compatible with the existing positional
+// (site, jar, token, fetchImpl, infoBody) callers in tests.
+async function readUserName(site, jar, token, fetchImpl, infoBody, { signal = null } = {}) {
   const k = stateKey(token)
   if (userNameCache.has(k)) return userNameCache.get(k)
   let name = infoBody ? nameFromInfo(infoBody) : ""
   if (!name) {
-    const r = await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true }).catch(() => null)
+    // login/info is a WRITE (it is what issues the daily grant), so a cancelled
+    // card read must not fire it: the quota sweep would earn nothing for a
+    // caller that is gone and still spend the account's request budget.
+    const r = await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true, signal }).catch((error) => {
+      if (isCancelled(error)) throw error
+      return null
+    })
     if (r && !unauthorizedOf(r)) name = nameFromInfo(r.body)
   }
   if (name) userNameCache.set(k, name)
   return name
 }
 
-async function readSiteData(token, fetchImpl = fetch) {
+async function readSiteData(token, fetchImpl = fetch, signal = null) {
   if (!token) throw Object.assign(new Error("缺少 ModelScope 访问令牌"), { signIn: "expired" })
+  if (signal?.aborted) throw cancelledError()
   const failures = []
   let unauthorizedSites = 0
   // A session rotation can land before a later step fails. Keep it on the
   // thrown error so the caller can persist it instead of falling back to the
   // (possibly invalidated) starting token on the next run.
   let rotated = ""
+  // Optional reads (rate/rules) answer null on an outage, but a cancellation is
+  // not an outage: swallowing it here would keep the sweep walking sites and
+  // reading ledger pages for a caller that already left.
+  const optional = (p) => p.catch((error) => { if (isCancelled(error)) throw error; return null })
   for (const site of SITES) {
     const jar = cookieJarFrom(token)
     try {
-      const balance = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
+      const balance = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true, signal })
       if (jar.token !== token) rotated = jar.token
       if (unauthorizedOf(balance)) {
-        const retry = await requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true }).catch(() => null)
+        const retry = await optional(requestJson(site, jar, AUTH_PATH, { fetchImpl, allowSession: true, signal }))
         if (jar.token !== token) rotated = jar.token
         // login/info succeeding proves the session is still valid. A later
         // balance failure (5xx/network/empty envelope) is an outage, not a
@@ -1291,7 +1346,7 @@ async function readSiteData(token, fetchImpl = fetch) {
           failures.push(new Error("登录态复核请求失败"))
           continue
         }
-        const again = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true })
+        const again = await requestJson(site, jar, BALANCE_PATH, { fetchImpl, allowSession: true, signal })
         if (jar.token !== token) rotated = jar.token
         if (unauthorizedOf(again)) {
           unauthorizedSites++
@@ -1300,24 +1355,31 @@ async function readSiteData(token, fetchImpl = fetch) {
         }
         if (!again.response.ok) throw new Error(`余额接口 HTTP ${again.response.status}`)
         if (!okEnvelope(again.body)) throw new Error("余额接口返回失败")
-        const ledger = await requestJson(site, jar, `${LEDGER_PATH}?page=1&page_size=${PAGE_SIZE}`, { fetchImpl })
-        const rate = await requestJson(site, jar, RATE_PATH, { fetchImpl }).catch(() => null)
-        const rules = await requestJson(site, jar, RULES_PATH, { fetchImpl }).catch(() => null)
-        const walked = await readLedger(site, jar, ledger, fetchImpl)
-        const user = await readUserName(site, jar, token, fetchImpl, retry.body)
+        const ledger = await requestJson(site, jar, `${LEDGER_PATH}?page=1&page_size=${PAGE_SIZE}`, { fetchImpl, signal })
+        const rate = await optional(requestJson(site, jar, RATE_PATH, { fetchImpl, signal }))
+        const rules = await optional(requestJson(site, jar, RULES_PATH, { fetchImpl, signal }))
+        const walked = await readLedger(site, jar, ledger, fetchImpl, signal)
+        const user = await readUserName(site, jar, token, fetchImpl, retry.body, { signal })
         return { ...summarize(again.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), ...(user ? { user } : {}), rotated: rotated || (jar.token !== token ? jar.token : "") }
       }
       if (!balance.response.ok) throw new Error(`余额接口 HTTP ${balance.response.status}`)
       if (!okEnvelope(balance.body)) throw new Error("余额接口返回失败")
-      const ledger = await requestJson(site, jar, `${LEDGER_PATH}?page=1&page_size=${PAGE_SIZE}`, { fetchImpl })
+      const ledger = await requestJson(site, jar, `${LEDGER_PATH}?page=1&page_size=${PAGE_SIZE}`, { fetchImpl, signal })
       if (!ledger.response.ok) throw new Error(`流水接口 HTTP ${ledger.response.status}`)
-      const rate = await requestJson(site, jar, RATE_PATH, { fetchImpl }).catch(() => null)
-      const rules = await requestJson(site, jar, RULES_PATH, { fetchImpl }).catch(() => null)
-      const walked = await readLedger(site, jar, ledger, fetchImpl)
-      const user = await readUserName(site, jar, token, fetchImpl)
+      const rate = await optional(requestJson(site, jar, RATE_PATH, { fetchImpl, signal }))
+      const rules = await optional(requestJson(site, jar, RULES_PATH, { fetchImpl, signal }))
+      const walked = await readLedger(site, jar, ledger, fetchImpl, signal)
+      const user = await readUserName(site, jar, token, fetchImpl, undefined, { signal })
       return { ...summarize(balance.body, walked.body, rate?.body, rules?.body, Date.now(), walked.partial), ...(user ? { user } : {}), rotated: rotated || (jar.token !== token ? jar.token : "") }
     } catch (error) {
       if (jar.token !== token) rotated = jar.token
+      // Cancellation ends the sweep: the other site is not a retry, it is more
+      // work for a caller that is gone. Keep the rotation evidence for the
+      // caller's persist step, exactly like the failure path does.
+      if (isCancelled(error)) {
+        if (rotated) error.rotated = rotated
+        throw error
+      }
       failures.push(error)
     }
   }
@@ -1602,15 +1664,20 @@ async function MsmoliPlusPlugin(input = {}) {
             // The caller's signal may live on init or on the Request itself
             // (the SDK passes a Request); ignoring either leaks a cancelled
             // call straight through to the upstream account.
-            // Both ends are required: mergeSignals filters on addEventListener,
-            // but settleGuards removes the listener. A signal missing (or
-            // throwing on) removeEventListener used to throw from inside the
-            // outer catch — past every guard, escaping as a rejected promise.
-            const callerSignals = [init.signal, reqInput instanceof Request ? reqInput.signal : null].filter((s) => s && typeof s.addEventListener === "function" && typeof s.removeEventListener === "function")
+            // Only addEventListener is required here. Requiring removeEventListener
+            // too would SILENTLY drop a signal that lacks it: the call would then
+            // ignore cancellation entirely and run to the TTFB cap. Removal is
+            // best-effort instead — the listener is registered `once`, so a failed
+            // removal leaves at most one inert listener, never a leak worth losing
+            // cancellation over.
+            const callerSignals = [init.signal, reqInput instanceof Request ? reqInput.signal : null].filter((s) => s && typeof s.addEventListener === "function")
             const alreadyAborted = () => callerSignals.some((s) => s.aborted)
             const callerSignal = mergeSignals(callerSignals)
             if (alreadyAborted()) return Response.json({ error: { message: "请求已取消" } }, { status: 499 })
-            callerSignal?.addEventListener("abort", linkAbort, { once: true })
+            // This is still outside the outer try. A signal whose addEventListener
+            // exists but throws must not turn the hook into a rejected promise;
+            // the TTFB timer and alreadyAborted() keep the call bounded regardless.
+            try { callerSignal?.addEventListener("abort", linkAbort, { once: true }) } catch {}
             let timedOut = false
             const ttfbTimer = setTimeout(() => { timedOut = true; ctrl.abort() }, TTFB_MS)
             // Called from normal returns AND from inside the catch below, so it
@@ -1675,18 +1742,28 @@ async function MsmoliPlusPlugin(input = {}) {
           },
         }
       },
-      async usage(getAuth) {
+      // Contract third argument is {signal, printOnly, asked}; `= {}` alone
+      // would still throw on an explicit null. The signal is the host's
+      // cancellation — ignoring it let a dismissed card keep sweeping both
+      // sites, walking ledger pages and firing the login/info write.
+      async usage(getAuth, _provider, opts = {}) {
+        const signal = opts?.signal ?? null
+        // The host abandons this refresh when it aborts; answering with an
+        // object (never rejecting) keeps the quota card's promise safe. No
+        // fields: there is nothing truthful to report about a read that never
+        // happened, and the host discards it.
+        if (signal?.aborted) return { signIn: "kept" }
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { error: safeError(error) } }
         if (!token) return { error: "请登录并填写 ModelScope ms- 访问令牌", signIn: "kept" }
         try {
           const data = await lockAndRefresh(getAuth, token, async (fresh) => {
             try {
-              const d = await readSiteData(fresh)
-              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh)
+              const d = await readSiteData(fresh, fetch, signal)
+              if (d.rotated) await persistRotation(getAuth, d.rotated, fresh, fetch, signal)
               return d
             } catch (e) {
-              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh).catch(() => {})
+              if (e?.rotated) await persistRotation(getAuth, e.rotated, fresh, fetch, signal).catch(() => {})
               throw e
             }
           })
@@ -1694,6 +1771,9 @@ async function MsmoliPlusPlugin(input = {}) {
           if (cardActions) usage.actions = [{ id: "checkin", label: "立即签到+喜欢" }]
           return usage
         } catch (error) {
+          // A cancelled refresh is not an account failure: report the neutral
+          // cancel state so the card is not stamped with an upstream error.
+          if (isCancelled(error)) return { signIn: "kept" }
           return { error: safeError(error, token), ...(error?.signIn ? { signIn: error.signIn } : {}) }
         }
       },
@@ -1762,7 +1842,7 @@ async function MsmoliPlusPlugin(input = {}) {
           // concurrent status call re-read the old token and falsely report it dead.
           const data = await lockAndRefresh(getAuth, token, async (fresh) => {
             try {
-              const d = await readSiteData(fresh, toolFetch(ctx?.abort))
+              const d = await readSiteData(fresh, toolFetch(ctx?.abort), ctx?.abort ?? null)
               if (d.rotated) await persistRotation(getAuth, d.rotated, fresh, fetch, ctx?.abort)
               return d
             } catch (e) {

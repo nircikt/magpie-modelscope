@@ -2919,6 +2919,173 @@ test("tool hooks tolerate a null ctx", async () => {
   }
 })
 
+// dailyKeys holds aliyun_bindlogin as well, so an aggregate "before > 0" can be
+// the Aliyun grant while today's login grant never landed. Reading that as
+// "此前已到账" hid a missing 200-魔粒 reward AND set outcome "claimed", so the
+// host stopped retrying and the reward was lost for the day.
+test("runTasks does not credit the login reward from another rule's grant", async () => {
+  const jar = cookieJarFrom("ms-" + "test-token")
+  const { fetchImpl } = fakeSite({
+    login: () => json({ success: true }),
+    // Aliyun bind-login already paid today; the daily login grant never did.
+    rules: () => json({ success: true, data: [
+      { rule_key: "daily_active", daily_cap: 1, today_used: 0, today_remain: 1, today_earned_amount: 0, amount: 200 },
+      { rule_key: "aliyun_bindlogin", daily_cap: 1, today_used: 1, today_remain: 0, today_earned_amount: 50, amount: 50 },
+    ] }),
+    stars: () => json({}),
+  })
+  const result = await runTasks(SITE, jar, { input: { magpie: { option: () => 0 } } }, fetchImpl)
+  assert.doesNotMatch(result.message, /此前已到账/)
+  assert.match(result.message, /今日无新增入账/)
+})
+
+// AbortSignal.any brand-checks its list, so a signal-shaped value (polyfill,
+// host wrapper) used to throw TypeError out of mergeSignals — which sits in
+// loader.fetch OUTSIDE the outer try, so it left as a rejected promise.
+test("mergeSignals merges signal-shaped values instead of throwing", async () => {
+  const shaped = (name) => ({
+    aborted: false,
+    addEventListener(_ev, fn) { this[`fn_${name}`] = fn },
+    removeEventListener() { throw new Error("hostile removal") },
+  })
+  const a = shaped("a")
+  const b = shaped("b")
+  let merged
+  assert.doesNotThrow(() => { merged = T8.mergeSignals([a, b]) })
+  assert.equal(merged.aborted, false)
+  a.fn_a()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(merged.aborted, true, "a shaped signal must still drive cancellation")
+
+  // A real native pair must keep merging through AbortSignal.any.
+  const c1 = new AbortController()
+  const c2 = new AbortController()
+  const native = T8.mergeSignals([c1.signal, c2.signal])
+  c2.abort()
+  assert.equal(native.aborted, true)
+  assert.equal(typeof AbortSignal.any, "function", "the native branch must be exercised")
+})
+
+// A signal whose addEventListener exists but throws is a "transport failure"
+// for this hook: it must still answer with a Response, never reject.
+test("a hostile signal method leaves loader.fetch as a Response", async () => {
+  const orig = globalThis.fetch
+  const loader = await (await pluginFactory({})).auth.loader(async () => ({ type: "api", key: "ms-" + "hostile-signal-token" }))
+  globalThis.fetch = async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } })
+  try {
+    const evil = { aborted: false, addEventListener: () => { throw new Error("BOOM") }, removeEventListener: () => {} }
+    const r = await loader.fetch("https://api-inference.modelscope.cn/v1/chat/completions", {
+      method: "POST", body: "{}", signal: evil,
+    })
+    assert.ok(r instanceof Response)
+    assert.ok(r.status >= 400 && r.status < 600, `degraded to an error Response, got ${r.status}`)
+  } finally { globalThis.fetch = orig }
+})
+
+// ── Host cancellation (usage third argument) ──────────────────────────
+// The host abandons a quota refresh when its card closes, and passes the
+// cancellation as usage's third argument. The hook used to ignore it: the
+// read swept BOTH sites, walked every ledger page and fired login/info (the
+// request that issues the daily grant) for a caller that was already gone.
+const CANCELLED = () => Object.assign(new Error("aborted"), { name: "AbortError" })
+const abortCtl = () => {
+  const c = new AbortController()
+  c.abort()
+  return c.signal
+}
+
+test("usage answers a cancelled refresh without touching the site", async () => {
+  const plugin = await pluginFactory({})
+  const calls = []
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => { calls.push(String(url)); return json({ success: true }) }
+  try {
+    const out = await plugin.auth.usage(async () => ({ type: "api", key: "ms-" + "cancel-before-token" }), undefined, { signal: abortCtl() })
+    assert.deepEqual(out, { signIn: "kept" })
+    assert.equal(calls.length, 0, "a cancelled refresh must not send a request")
+    // A null options bag is still legal (the destructuring used to throw).
+    const nulled = await plugin.auth.usage(async () => ({ type: "api", key: "" }), undefined, null)
+    assert.equal(nulled.signIn, "kept")
+  } finally { globalThis.fetch = orig }
+})
+
+test("readSiteData stops at the first site once the caller cancels", async () => {
+  const ctrl = new AbortController()
+  const calls = []
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    calls.push(String(url))
+    // The balance answer is fine; the cancel lands before the ledger walk.
+    if (url.includes("/balance")) { ctrl.abort(); return json({ success: true, data: { available_balance: 10 } }) }
+    return json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+  }
+  try {
+    await assert.rejects(() => T6.readSiteData("ms-" + "cancel-midread", fetch, ctrl.signal), (e) => e?.cancelled === true)
+    const sites = new Set(calls.map((u) => new URL(u).host))
+    assert.equal(sites.size, 1, `the sweep must not walk a second site: ${[...sites].join(",")}`)
+    assert.ok(!calls.some((u) => u.includes("/transactions")), "no ledger page after the cancel")
+    assert.ok(!calls.some((u) => u.includes("/login/info")), "no login/info write after the cancel")
+  } finally { globalThis.fetch = orig }
+})
+
+test("a cancelled read is reported as cancellation, not as a site failure", async () => {
+  const ctrl = new AbortController()
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => { ctrl.abort(); throw CANCELLED() }
+  try {
+    await assert.rejects(() => T6.readSiteData("ms-" + "cancel-refused", fetch, ctrl.signal), (e) => e?.cancelled === true && !e?.signIn)
+    // Same for a request that is cancelled before it is even sent.
+    const calls = []
+    globalThis.fetch = async (url) => { calls.push(url); return json({ success: true }) }
+    await assert.rejects(
+      () => T6.requestJson(SITE, cookieJarFrom("ms-" + "cancel-preflight"), "/openapi/v1/magicubes/balance", { signal: abortCtl() }),
+      (e) => e?.name === "AbortError",
+    )
+    assert.equal(calls.length, 0, "a pre-aborted read must not reach the wire")
+  } finally { globalThis.fetch = orig }
+})
+
+// A response's body reader ignores the fetch signal once the headers are in
+// hand: the abort has to be observed between chunks, or a cancelled read keeps
+// buffering and returns a "successful" answer for a caller that is gone.
+test("a body read that is cancelled mid-flight rejects and releases the stream", async () => {
+  const ctrl = new AbortController()
+  const enc = new TextEncoder()
+  let released = false
+  let pulls = 0
+  const body = new ReadableStream({
+    pull(c) {
+      pulls++
+      // First chunk lands while the caller is still there; the abort arrives
+      // with the second one, so only a between-chunks check can observe it.
+      if (pulls === 1) { c.enqueue(enc.encode('{"success":true,"data":')); return }
+      ctrl.abort()
+      c.enqueue(enc.encode('{"available_balance":5}}'))
+      c.close()
+    },
+    cancel() { released = true },
+  })
+  const fetchImpl = async () => new Response(body, { status: 200, headers: { "content-type": "application/json" } })
+  await assert.rejects(
+    () => T6.requestJson(SITE, cookieJarFrom("ms-" + "cancel-midbody"), "/openapi/v1/magicubes/balance", { fetchImpl, signal: ctrl.signal }),
+    (e) => e?.cancelled === true,
+  )
+  assert.equal(released, true, "the cancelled body must be released, not left checked out")
+  assert.ok(pulls >= 2, "the abort must arrive after a chunk was already read")
+})
+
+test("usage does not stamp an error on a refresh the host abandoned", async () => {
+  const ctrl = new AbortController()
+  const plugin = await pluginFactory({})
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => { ctrl.abort(); throw CANCELLED() }
+  try {
+    const out = await plugin.auth.usage(async () => ({ type: "api", key: "ms-" + "cancel-usage" }), undefined, { signal: ctrl.signal })
+    assert.equal(out.error, undefined, `a cancelled refresh must not report an upstream error: ${out.error}`)
+    assert.equal(out.signIn, "kept")
+  } finally { globalThis.fetch = orig }
+})
+
 test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)
