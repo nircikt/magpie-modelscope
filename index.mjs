@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.23
+// ModelScope Magicube companion for magpie — v0.3.29
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -23,6 +23,9 @@ const PAGE_SIZE = 50
 const MAX_PAGES = 8
 const MAX_LIKE_ATTEMPTS = 24
 const LIKE_PACING_MS = 1_200
+// One press of the card button sweeps the whole day's like quota (the site caps
+// interaction_like at 10/day); the site's own today_remain still bounds it.
+const CARD_LIKE_TARGET = 10
 const TTFB_MS = 50_000 // < host ctx.abort 55s so the clean 504 fires first
 const SSE_IDLE_MS = 45_000
 const AUTH_PATH = "/api/v1/users/login/info"
@@ -1055,7 +1058,26 @@ async function likePoolIds(fetchImpl = fetch) {
 // this account already starred.
 async function likeCandidates(opts, starred, fetchImpl) {
   const override = listOf(optionOf(opts.input, "like_models", null), null)
-  if (override) return [...new Set(override)].filter((m) => validModelId(m) && !starred.has(m))
+  // The card button asks for a whole-day sweep (opts.likes). A short explicit
+  // like_models list must not cap that press at its own length: top it up with
+  // fresh catalog targets the account has not starred yet.
+  const need = opts.likes == null ? 0 : Math.max(0, Math.floor(Number(opts.likes) || 0))
+  if (override) {
+    const picked = [...new Set(override)].filter((m) => validModelId(m) && !starred.has(m))
+    if (need === 0 || picked.length >= need) return picked
+    let extra = []
+    try { extra = await likePoolIds(fetchImpl) } catch {
+      try { extra = Object.keys(await cachedCatalog(fetchImpl)) } catch { extra = [] }
+    }
+    const seen = new Set(picked)
+    for (const id of [...LIVE_MODELS, ...DEFAULT_LIKE_MODELS, ...extra]) {
+      if (picked.length >= need) break
+      if (!validModelId(id) || starred.has(id) || seen.has(id)) continue
+      seen.add(id)
+      picked.push(id)
+    }
+    return picked
+  }
   let catalogIds = []
   try { catalogIds = await likePoolIds(fetchImpl) } catch {
     try { catalogIds = Object.keys(await cachedCatalog(fetchImpl)) } catch { catalogIds = [] }
@@ -1099,7 +1121,10 @@ async function runTasks(site, jar, opts, fetchImpl) {
   // ② auto likes: bounded by the site's remaining count and the option, counted
   //    from the site's own reward counter, paced, and drawing fresh targets so a
   //    static list does not exhaust into permanent 400 "重复操作".
-  const want = Math.max(0, Math.floor(Number(optionOf(opts.input, "auto_likes", 5)) || 0))
+  //    opts.likes is the card button's explicit sweep (one press = the day's
+  //    quota); the scheduled daily run keeps the configured auto_likes option.
+  const configuredLikes = Math.max(0, Math.floor(Number(optionOf(opts.input, "auto_likes", 5)) || 0))
+  const want = opts.likes == null ? configuredLikes : Math.max(0, Math.floor(Number(opts.likes) || 0))
   let likeGain = null
   let attempts = 0
   let skipped = 0
@@ -1528,12 +1553,12 @@ async function MsmoliPlusPlugin(input = {}) {
   }
   // Shared sign-in + like core, used by both the daily checkin hook and the
   // card action so they behave identically and share the per-account lock.
-  const checkinRun = async (getAuth, token, fetchImpl = fetch, signal = null) => {
+  const checkinRun = async (getAuth, token, fetchImpl = fetch, signal = null, likes = null) => {
     const failures = []
     for (const site of SITES) {
       const jar = cookieJarFrom(token)
       try {
-        const result = await runTasks(site, jar, { input, signal }, fetchImpl)
+        const result = await runTasks(site, jar, { input, signal, likes }, fetchImpl)
         // A rotation that landed before a later step failed is still the best
         // evidence of the live session; keep it even on a failed answer.
         if (jar.token && jar.token !== token) await persistRotation(getAuth, jar.token, token, fetchImpl, signal)
@@ -1559,9 +1584,9 @@ async function MsmoliPlusPlugin(input = {}) {
   // One task invocation = both sites, all exits. Drop the pool once at the end
   // (not per site: that would re-fetch 20 pages mid-invocation and risk the
   // host's 55s abort window). Success, failure and cancellation all clear it.
-  const checkinCore = async (getAuth, token, fetchImpl = fetch, signal = null) => {
+  const checkinCore = async (getAuth, token, fetchImpl = fetch, signal = null, likes = null) => {
     try {
-      return await checkinRun(getAuth, token, fetchImpl, signal)
+      return await checkinRun(getAuth, token, fetchImpl, signal, likes)
     } finally {
       resetLikePool()
     }
@@ -1597,7 +1622,7 @@ async function MsmoliPlusPlugin(input = {}) {
         {
           key: "auto_likes",
           label: "自动喜欢",
-          description: "每日自动给模型点喜欢（收藏/喜欢任务，约 2 魔粒/次，站点上限 10 次/天；以站点剩余次数为准）。已收藏过的目标会被记住并跳过。",
+          description: "每日自动给模型点喜欢（收藏/喜欢任务，约 2 魔粒/次，站点上限 10 次/天；以站点剩余次数为准）。已收藏过的目标会被记住并跳过。卡片上的「立即签到+喜欢10次」按钮一次做完当日全部次数，不受本值限制（本值设为 0 时按钮也不喜欢）。",
           default: 5,
         },
         {
@@ -1761,7 +1786,7 @@ async function MsmoliPlusPlugin(input = {}) {
             }
           })
           const { rotated, ...usage } = data
-          if (cardActions) usage.actions = [{ id: "checkin", label: "立即签到+喜欢" }]
+          if (cardActions) usage.actions = [{ id: "checkin", label: `立即签到+喜欢${CARD_LIKE_TARGET}次` }]
           return usage
         } catch (error) {
           // A cancelled refresh is not an account failure: report the neutral
@@ -1796,7 +1821,13 @@ async function MsmoliPlusPlugin(input = {}) {
         try {
           // The host's abort must reach the task run, or a dismissed card keeps
           // liking models in the background.
-          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, fetch, signal ?? null))
+          // One press does the whole day: at least CARD_LIKE_TARGET likes, or the
+          // user's larger auto_likes setting; the site's today_remain still caps it.
+          // An explicit auto_likes=0 stays off — the button must not like behind a
+          // switched-off option.
+          const configured = Math.max(0, Math.floor(Number(optionOf(input, "auto_likes", 5)) || 0))
+          const likes = configured === 0 ? 0 : Math.max(CARD_LIKE_TARGET, configured)
+          const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, fetch, signal ?? null, likes))
           return { message: result.message || result.outcome }
         } catch (error) {
           return { message: safeError(error, token) }

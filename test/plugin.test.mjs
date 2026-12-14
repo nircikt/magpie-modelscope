@@ -582,6 +582,7 @@ test("usage exposes a checkin card action only when cardActions is enabled, and 
     const on = await pluginFactory({ magpie: { cardActions: true } })
     const u = await on.auth.usage(getAuth)
     assert.ok(Array.isArray(u.actions) && u.actions[0].id === "checkin")
+    assert.match(u.actions[0].label, /10次/, "the button must say it sweeps the whole day")
     const act = await on.auth.action(getAuth, null, { id: "checkin" })
     assert.ok(typeof act.message === "string" && act.message.length > 0)
     // A non-empty string alone also passes for "登录态失效"/"站点暂时不可用":
@@ -706,6 +707,77 @@ test("action checkin runs the sign-in core and threads abort", async () => {
   } finally {
     globalThis.fetch = orig
   }
+})
+
+// One press of the card button must do the whole day's like quota, not one like
+// per press: the sweep is independent of the (smaller) auto_likes option.
+test("the card button sweeps ten likes in one press even when auto_likes is 1", async () => {
+  const orig = globalThis.fetch
+  let puts = 0
+  const targets = Array.from({ length: 12 }, (_, i) => `Qwen/Sweep-Target-${i + 1}`)
+  globalThis.fetch = async (url, init = {}) => {
+    if (url.endsWith("/login/info")) return json({ success: true })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 10, today_used: puts, amount: 2 }] })
+    if (url.includes("/stars") && init.method === "PUT") { puts++; return json({ Code: 200, Success: true }) }
+    return json({ success: true, data: {} })
+  }
+  try {
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? targets.join(",") : null) } })
+    const r = await plugin.auth.action(async () => ({ type: "api", key: "ms-" + "sweep-token" }), null, { id: "checkin" })
+    assert.equal(puts, 10, `one press must do the day's ten likes, got ${puts}: ${r.message}`)
+    assert.match(r.message, /自动喜欢入账 10 次/)
+  } finally { globalThis.fetch = orig }
+})
+
+test("a short like_models list is topped up so one press still reaches ten", async () => {
+  const orig = globalThis.fetch
+  let puts = 0
+  globalThis.fetch = async (url, init = {}) => {
+    if (url.endsWith("/login/info")) return json({ success: true })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 10, today_used: puts, amount: 2 }] })
+    if (url.includes("/dolphin/models")) return json({ Success: true, Data: { Model: { Models: Array.from({ length: 12 }, (_, i) => ({ Path: "pool", Name: `Top-Up-${i + 1}` })) } } })
+    if (url.includes("/stars") && init.method === "PUT") { puts++; return json({ Code: 200, Success: true }) }
+    return json({ success: true, data: {} })
+  }
+  try {
+    __test.resetLikePool()
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 2 : k === "like_models" ? "Qwen/Only-One,Qwen/Only-Two" : null) } })
+    const r = await plugin.auth.action(async () => ({ type: "api", key: "ms-" + "topup-token" }), null, { id: "checkin" })
+    assert.equal(puts, 10, `a two-id list must not cap the sweep: ${puts} (${r.message})`)
+  } finally { globalThis.fetch = orig; __test.resetLikePool() }
+})
+
+test("auto_likes=0 keeps the card button from liking", async () => {
+  const orig = globalThis.fetch
+  let puts = 0
+  globalThis.fetch = async (url, init = {}) => {
+    if (url.endsWith("/login/info")) return json({ success: true })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 10, today_used: 0, amount: 2 }] })
+    if (url.includes("/stars") && init.method === "PUT") { puts++; return json({ Code: 200, Success: true }) }
+    return json({ success: true, data: {} })
+  }
+  try {
+    const plugin = await pluginFactory({ magpie: { option: () => 0 } })
+    await plugin.auth.action(async () => ({ type: "api", key: "ms-" + "likes-off-token" }), null, { id: "checkin" })
+    assert.equal(puts, 0, "a switched-off option must stay off on the card path too")
+  } finally { globalThis.fetch = orig }
+})
+
+test("the scheduled daily checkin still honours auto_likes", async () => {
+  const orig = globalThis.fetch
+  let puts = 0
+  const targets = Array.from({ length: 12 }, (_, i) => `Qwen/Daily-Target-${i + 1}`)
+  globalThis.fetch = async (url, init = {}) => {
+    if (url.endsWith("/login/info")) return json({ success: true })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 10, today_used: puts, amount: 2 }] })
+    if (url.includes("/stars") && init.method === "PUT") { puts++; return json({ Code: 200, Success: true }) }
+    return json({ success: true, data: {} })
+  }
+  try {
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 2 : k === "like_models" ? targets.join(",") : null) } })
+    await plugin.auth.checkin(async () => ({ type: "api", key: "ms-" + "daily-token" }))
+    assert.equal(puts, 2, "the daily run keeps the configured option, not the button sweep")
+  } finally { globalThis.fetch = orig }
 })
 
 // ── v0.3.7 regression: dedupe survives rotation, tool spellings, full auth record ──

@@ -72,6 +72,29 @@ console.log("agent surface:")
 ok("no agent tool hooks exposed", plugin.tool === undefined && !("tool" in plugin))
 ok("no MCP declarations in the plugin object", !Object.keys(plugin).some((k) => /mcp/i.test(k)))
 
+console.log("card sweep:")
+// One press of the card button must sweep the day's quota, not one like per
+// press. The mock site caps remaining at 3, so a correct sweep fires 3 PUTs
+// even though auto_likes is 1.
+const sweepFetch = globalThis.fetch
+let sweepPuts = 0
+const sweepJson = (v) => new Response(JSON.stringify(v), { status: 200 })
+globalThis.fetch = async (url, init = {}) => {
+  if (url.endsWith("/login/info")) return sweepJson({ success: true })
+  if (url.endsWith("/earn/rules")) return sweepJson({ success: true, data: [{ rule_key: "interaction_like", today_remain: 3, today_used: sweepPuts, amount: 2 }] })
+  if (url.includes("/transactions")) return sweepJson({ success: true, data: { records: [], total: 0, page_size: 50 } })
+  if (url.endsWith("/balance")) return sweepJson({ success: true, data: { available_balance: 5 } })
+  if (url.includes("/stars") && init.method === "PUT") { sweepPuts++; return sweepJson({ Code: 200, Success: true }) }
+  return sweepJson({ success: true, data: {} })
+}
+try {
+  const cp = await factory({ magpie: { cardActions: true, option: (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? "Qwen/Card-A,Qwen/Card-B,Qwen/Card-C,Qwen/Card-D" : null) } })
+  const u = await cp.auth.usage(async () => ({ type: "api", key: "ms-" + "check-card" }), null, {})
+  ok("card action label announces the ten-like sweep", /10次/.test(u.actions?.[0]?.label || ""))
+  await cp.auth.action(async () => ({ type: "api", key: "ms-" + "check-card" }), null, { id: "checkin" })
+  ok("one card press sweeps the site's remaining quota", sweepPuts === 3)
+} finally { globalThis.fetch = sweepFetch }
+
 console.log("manifest:")
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
 ok("type module", pkg.type === "module")
