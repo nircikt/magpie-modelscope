@@ -1,0 +1,11 @@
+/* Provider-panel entry shell — the host's zinc neutral language (same tokens as
+   the OmniAI/KeyRuo shells): one quiet solid primary, outline secondary. */
+:root{color-scheme:light dark;--ink:#18181b;--muted:#71717a;--line:#e4e4e7;--primary:#27272a;--on:#fafafa;--bg:transparent}
+@media (prefers-color-scheme: dark){:root{--ink:#fafafa;--muted:#a1a1aa;--line:#3f3f46;--primary:#fafafa;--on:#18181b}}
+*{box-sizing:border-box}
+body{margin:0;padding:10px 12px;background:var(--bg);color:var(--ink);font:13px/1.5 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif}
+.bar{display:flex;gap:8px;flex-wrap:wrap}
+button{appearance:none;border:1px solid var(--primary);background:var(--primary);color:var(--on);border-radius:8px;padding:6px 14px;font:inherit;font-weight:600;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+#status{margin:8px 0 0;min-height:18px;color:var(--muted);font-size:12px}
+#status:empty{display:none}

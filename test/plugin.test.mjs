@@ -780,8 +780,10 @@ test("the scheduled daily checkin still honours auto_likes", async () => {
   } finally { globalThis.fetch = orig }
 })
 
-// The provider settings dialog has no button slot, so the like button is an
-// option toggle: a rising edge on like_now runs one sweep, and only that edge.
+// The provider dialog's actions are real click buttons in the provider-slot
+// panel (magpie.panels): the host-served shell navigates the iframe to the
+// loopback service, whose buttons POST /api/run. These tests drive that service
+// over real HTTP on an ephemeral port.
 function triggerSite(remain = 3) {
   let puts = 0
   const targets = Array.from({ length: 12 }, (_, i) => `Qwen/Trigger-Target-${i + 1}`)
@@ -802,101 +804,101 @@ function triggerAuthFile(name) {
   return () => { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
 }
 
-test("the settings-page like button fires one sweep on the off-to-on edge", async () => {
+// Panel HTTP must use the REAL fetch: these tests replace globalThis.fetch with
+// a site mock, which would otherwise swallow the loopback calls too.
+const realFetch = globalThis.fetch.bind(globalThis)
+const panelPost = (srv, action) => realFetch(`http://127.0.0.1:${srv.port}/api/run`, {
+  method: "POST",
+  headers: { "content-type": "application/json", "x-panel-nonce": srv.nonce },
+  body: JSON.stringify({ action }),
+})
+
+test("the provider panel serves real click buttons and a per-boot nonce", async () => {
+  const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }), state: () => ({ at: "2026-01-01T00:00:00Z", outcome: "claimed", message: "ok" }), version: "0.4.0" })
+  try {
+    const base = `http://127.0.0.1:${srv.port}`
+    const page = await (await realFetch(base + "/")).text()
+    assert.ok(page.includes("自动签到") && page.includes("立即喜欢10次"), "both click buttons are on the panel page")
+    assert.ok(page.includes(`data-nonce="${srv.nonce}"`), "the page carries the boot nonce")
+    const state = await (await realFetch(base + "/api/state")).json()
+    assert.equal(state.message, "ok")
+  } finally { await srv.close() }
+})
+
+test("panel writes require the nonce and a known action", async () => {
+  const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }) })
+  try {
+    const base = `http://127.0.0.1:${srv.port}`
+    const noNonce = await realFetch(base + "/api/run", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "likes" }) })
+    assert.equal(noNonce.status, 403)
+    const bad = await realFetch(base + "/api/run", { method: "POST", headers: { "content-type": "application/json", "x-panel-nonce": srv.nonce }, body: JSON.stringify({ action: "nope" }) })
+    assert.equal(bad.status, 400)
+  } finally { await srv.close() }
+})
+
+test("the panel like button sweeps the site's remaining quota in one click", async () => {
   const site = triggerSite()
   const orig = globalThis.fetch
   globalThis.fetch = site.fetchImpl
-  const restoreAuth = triggerAuthFile("trigger-edge")
+  const restoreAuth = triggerAuthFile("panel-likes")
+  await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? site.targets.join(",") : null) } })
+  const srv = await __test.startPanelServer({ port: 0, run: __test.panelRun, state: __test.panelState })
   try {
-    let on = false
-    const option = (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? site.targets.join(",") : k === "like_now" ? on : null)
-    const live = await pluginFactory({ magpie: { option } })
-    live.config({ provider: {} })
-    assert.equal(await __test.flushLikeTrigger(), null, "saving with the button off must not like anything")
-    assert.equal(site.count(), 0)
-    on = true
-    live.config({ provider: {} })
-    const result = await __test.flushLikeTrigger()
-    assert.equal(site.count(), 3, `one press sweeps the site's remaining quota: ${site.count()} (${result?.message})`)
-    live.config({ provider: {} })
-    await __test.flushLikeTrigger()
-    assert.equal(site.count(), 3, "staying on must not spend the quota again")
-    on = false
-    live.config({ provider: {} })
-    on = true
-    live.config({ provider: {} })
-    await __test.flushLikeTrigger()
-    assert.equal(site.count(), 6, "off then on is a fresh press")
+    const res = await panelPost(srv, "likes")
+    const j = await res.json()
+    assert.equal(res.status, 200)
+    assert.equal(site.count(), 3, `one click sweeps the remaining quota: ${site.count()} (${j.message})`)
+    assert.ok(j.message)
     const note = JSON.parse(readFileSync(__test.likeButtonFile(), "utf8"))
-    assert.ok(note.at && typeof note.message === "string" && note.message.length > 0, "the press leaves an inspectable result note")
-  } finally { globalThis.fetch = orig; restoreAuth() }
+    assert.ok(note.at && note.message, "the click leaves an inspectable result note")
+  } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
 })
 
-test("a usage refresh picks up the settings button edge when config was not called", async () => {
+test("the panel checkin button signs in without spending likes", async () => {
   const site = triggerSite()
+  let logins = 0
+  const inner = site.fetchImpl
   const orig = globalThis.fetch
-  globalThis.fetch = site.fetchImpl
-  const restoreAuth = triggerAuthFile("trigger-usage")
+  globalThis.fetch = async (url, init) => { if (url.endsWith("/login/info")) logins++; return inner(url, init) }
+  const restoreAuth = triggerAuthFile("panel-checkin")
+  await pluginFactory({ magpie: { option: () => null } })
+  const srv = await __test.startPanelServer({ port: 0, run: __test.panelRun, state: __test.panelState })
   try {
-    let on = false
-    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? site.targets.join(",") : k === "like_now" ? on : null) } })
-    on = true
-    await plugin.auth.usage(async () => ({ type: "api", key: "ms-" + "trigger-usage-token" }), null, {})
-    await __test.flushLikeTrigger()
-    assert.equal(site.count(), 3, "the next quota refresh starts the press")
-  } finally { globalThis.fetch = orig; restoreAuth() }
+    const res = await panelPost(srv, "checkin")
+    assert.equal(res.status, 200)
+    assert.ok(logins >= 1, "sign-in touched the login endpoint")
+    assert.equal(site.count(), 0, "checkin alone spends no likes")
+  } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
 })
 
-test("a plugin loaded with the button already on does not fire at startup", async () => {
+test("the panel refuses a second concurrent run", async () => {
   const site = triggerSite()
+  const inner = site.fetchImpl
   const orig = globalThis.fetch
-  globalThis.fetch = site.fetchImpl
-  const restoreAuth = triggerAuthFile("trigger-primed")
-  try {
-    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "like_now" ? true : k === "like_models" ? site.targets.join(",") : null) } })
-    plugin.config({ provider: {} })
-    await __test.flushLikeTrigger()
-    assert.equal(site.count(), 0, "a restart or reload must not spend the daily quota")
-  } finally { globalThis.fetch = orig; restoreAuth() }
-})
-
-test("the settings-page button stays off when auto_likes is 0", async () => {
-  const site = triggerSite()
-  const orig = globalThis.fetch
-  globalThis.fetch = site.fetchImpl
-  const restoreAuth = triggerAuthFile("trigger-off")
-  try {
-    let on = false
-    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "like_now" ? on : 0) } })
-    on = true
-    plugin.config({ provider: {} })
-    const result = await __test.flushLikeTrigger()
-    assert.equal(site.count(), 0)
-    assert.equal(result.outcome, "skipped")
-  } finally { globalThis.fetch = orig; restoreAuth() }
-})
-
-test("the settings-page button without a stored token reports, never throws", async () => {
-  const site = triggerSite()
-  const orig = globalThis.fetch
-  globalThis.fetch = site.fetchImpl
-  const empty = nodePath.join(STATE_TMP, "plugin-auth-trigger-empty.json")
-  writeFileSync(empty, "{}", "utf8")
-  const prev = process.env.MODELSCOPE_AUTH_FILE
-  process.env.MODELSCOPE_AUTH_FILE = empty
-  try {
-    let on = false
-    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "like_now" ? on : null) } })
-    on = true
-    plugin.config(null)
-    const result = await __test.flushLikeTrigger()
-    assert.equal(result.outcome, "failed")
-    assert.equal(site.count(), 0)
-  } finally {
-    globalThis.fetch = orig
-    if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE
-    else process.env.MODELSCOPE_AUTH_FILE = prev
+  globalThis.fetch = async (url, init) => {
+    if (url.includes("/stars") && init.method === "PUT") await new Promise((r) => setTimeout(r, 200))
+    return inner(url, init)
   }
+  const restoreAuth = triggerAuthFile("panel-busy")
+  await pluginFactory({ magpie: { option: (_p, k) => (k === "like_models" ? site.targets.join(",") : null) } })
+  const srv = await __test.startPanelServer({ port: 0, run: __test.panelRun, state: __test.panelState })
+  try {
+    const first = panelPost(srv, "likes")
+    await new Promise((r) => setTimeout(r, 80))
+    const second = await panelPost(srv, "likes")
+    assert.equal(second.status, 409)
+    await first
+    assert.equal(site.count(), 3)
+  } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
+})
+
+test("the loopback panel binds only when the host passes a state directory", async () => {
+  await pluginFactory({ directory: STATE_TMP, magpie: { option: () => null } })
+  const p = __test.panel()
+  assert.ok(p && p.port > 0, "the real host gets a loopback panel")
+  await p.close()
+  await pluginFactory({ magpie: { option: () => null } })
+  assert.equal(__test.panel(), null, "unit-test instances bind no port")
 })
 
 // ── v0.3.7 regression: dedupe survives rotation, tool spellings, full auth record ──

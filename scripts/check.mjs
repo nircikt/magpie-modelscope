@@ -83,8 +83,17 @@ ok("no MCP declarations in the plugin object", !Object.keys(plugin).some((k) => 
 
 console.log("card sweep:")
 const optKeys = (plugin.auth.options ?? []).map((o) => o.key)
-ok("settings page exposes the like button option", optKeys.includes("like_now"))
-ok("like button option defaults to off", (plugin.auth.options ?? []).find((o) => o.key === "like_now")?.default === false)
+ok("no option toggles: actions live in the provider panel", optKeys.length === 0)
+const manifest0 = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
+ok("provider-slot panel declared", (manifest0.magpie?.panels ?? []).some((p) => p.slot === "provider" && p.file === "./ui/panel.html"))
+const shellHtml = readFileSync(path.join(root, "ui/panel.html"), "utf8")
+ok("shell loads the host bridge and external logic", shellHtml.includes("_magpie/bridge.js") && shellHtml.includes("panel.js"))
+ok("shell carries both click buttons", shellHtml.includes("自动签到") && shellHtml.includes("立即喜欢10次"))
+const shellJs = readFileSync(path.join(root, "ui/panel.js"), "utf8")
+ok("shell clicks navigate to the loopback service", shellJs.includes("localhost:3510") && shellJs.includes("?run="))
+const svcSrc = readFileSync(path.join(root, "src/panel-server.mjs"), "utf8")
+ok("panel service binds loopback only", svcSrc.includes('"127.0.0.1"'))
+ok("panel writes require the per-boot nonce", svcSrc.includes("x-panel-nonce"))
 // One press of the card button must sweep the day's quota, not one like per
 // press. The mock site caps remaining at 3, so a correct sweep fires 3 PUTs
 // even though auto_likes is 1.
@@ -121,7 +130,7 @@ const shipped = [...new Set(["index.mjs", "package.json", "README.md", "tasks.ht
 const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
   const p = path.join(dir, e.name)
   if (e.isDirectory()) return e.name === "node_modules" || e.name === ".git" ? [] : walk(p)
-  return /\.(mjs|js|json|md|html|svg|txt)$/.test(e.name) ? [p] : []
+  return /\.(mjs|js|json|md|html|css|svg|txt)$/.test(e.name) ? [p] : []
 })
 // A whitelisted path that does not resolve must FAIL, not be silently skipped:
 // shipping less than the manifest claims is itself a delivery defect.
