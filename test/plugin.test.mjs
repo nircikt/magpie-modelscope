@@ -832,6 +832,21 @@ test("the settings-page like button fires one sweep on the off-to-on edge", asyn
   } finally { globalThis.fetch = orig; restoreAuth() }
 })
 
+test("a usage refresh picks up the settings button edge when config was not called", async () => {
+  const site = triggerSite()
+  const orig = globalThis.fetch
+  globalThis.fetch = site.fetchImpl
+  const restoreAuth = triggerAuthFile("trigger-usage")
+  try {
+    let on = false
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? site.targets.join(",") : k === "like_now" ? on : null) } })
+    on = true
+    await plugin.auth.usage(async () => ({ type: "api", key: "ms-" + "trigger-usage-token" }), null, {})
+    await __test.flushLikeTrigger()
+    assert.equal(site.count(), 3, "the next quota refresh starts the press")
+  } finally { globalThis.fetch = orig; restoreAuth() }
+})
+
 test("a plugin loaded with the button already on does not fire at startup", async () => {
   const site = triggerSite()
   const orig = globalThis.fetch

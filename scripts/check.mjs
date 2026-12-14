@@ -1,8 +1,17 @@
 // Delivery self-check: dynamic-import truth assertions + manifest/icon validity
 // + no local paths / real tokens in shipped source. Run: node scripts/check.mjs
-import { readFileSync, readdirSync, statSync } from "node:fs"
+import { readFileSync, readdirSync, statSync, mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import path from "node:path"
+import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
+
+// Checks must never read or write the user's real starred memory / auth store:
+// a stateful check passes once and then fails on every later run (the sweep
+// probe's targets would already be marked starred).
+const checkState = mkdtempSync(path.join(tmpdir(), "msmoli-check-"))
+process.env.MODELSCOPE_STATE_DIR = checkState
+process.env.MODELSCOPE_AUTH_FILE = path.join(checkState, "plugin-auth.json")
+writeFileSync(process.env.MODELSCOPE_AUTH_FILE, "{}", "utf8")
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 let pass = 0, fail = 0
@@ -151,4 +160,5 @@ if (uncovered.length) console.log("    whitelisted paths not scanned:", uncovere
 ok("every whitelisted path exists and is scanned", uncovered.length === 0)
 
 console.log(`\ncheck: ${pass} passed, ${fail} failed`)
+try { rmSync(checkState, { recursive: true, force: true }) } catch { /* temp cleanup is best-effort */ }
 process.exit(fail ? 1 : 0)

@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.31
+// ModelScope Magicube companion for magpie — v0.3.32
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.31 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.32 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -1847,6 +1847,10 @@ async function MsmoliPlusPlugin(input = {}) {
         // fields: there is nothing truthful to report about a read that never
         // happened, and the host discards it.
         if (signal?.aborted) return { signIn: "kept" }
+        // The settings dialog's save does not call config() on every host build,
+        // so the like button's rising edge is also picked up here: the next
+        // usage refresh (or opening the quota card) starts the press.
+        try { noteLikeTrigger(null) } catch { /* the button must never break a quota read */ }
         let token = ""
         try { token = tokenOf(await getAuth()) } catch (error) { return { error: safeError(error) } }
         if (!token) return { error: "请登录并填写 ModelScope ms- 访问令牌", signIn: "kept" }
