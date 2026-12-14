@@ -73,6 +73,9 @@ ok("no agent tool hooks exposed", plugin.tool === undefined && !("tool" in plugi
 ok("no MCP declarations in the plugin object", !Object.keys(plugin).some((k) => /mcp/i.test(k)))
 
 console.log("card sweep:")
+const optKeys = (plugin.auth.options ?? []).map((o) => o.key)
+ok("settings page exposes the like button option", optKeys.includes("like_now"))
+ok("like button option defaults to off", (plugin.auth.options ?? []).find((o) => o.key === "like_now")?.default === false)
 // One press of the card button must sweep the day's quota, not one like per
 // press. The mock site caps remaining at 3, so a correct sweep fires 3 PUTs
 // even though auto_likes is 1.

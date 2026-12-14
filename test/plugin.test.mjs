@@ -780,6 +780,108 @@ test("the scheduled daily checkin still honours auto_likes", async () => {
   } finally { globalThis.fetch = orig }
 })
 
+// The provider settings dialog has no button slot, so the like button is an
+// option toggle: a rising edge on like_now runs one sweep, and only that edge.
+function triggerSite(remain = 3) {
+  let puts = 0
+  const targets = Array.from({ length: 12 }, (_, i) => `Qwen/Trigger-Target-${i + 1}`)
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith("/login/info")) return json({ success: true })
+    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: remain, today_used: puts, amount: 2 }] })
+    if (url.includes("/stars") && init.method === "PUT") { puts++; return json({ Code: 200, Success: true }) }
+    return json({ success: true, data: {} })
+  }
+  return { fetchImpl, targets, count: () => puts }
+}
+
+function triggerAuthFile(name) {
+  const file = nodePath.join(STATE_TMP, `plugin-auth-${name}.json`)
+  writeFileSync(file, JSON.stringify({ "msmoli-plus": { type: "api", key: "ms-" + `${name}-token` } }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = file
+  return () => { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
+}
+
+test("the settings-page like button fires one sweep on the off-to-on edge", async () => {
+  const site = triggerSite()
+  const orig = globalThis.fetch
+  globalThis.fetch = site.fetchImpl
+  const restoreAuth = triggerAuthFile("trigger-edge")
+  try {
+    let on = false
+    const option = (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? site.targets.join(",") : k === "like_now" ? on : null)
+    const live = await pluginFactory({ magpie: { option } })
+    live.config({ provider: {} })
+    assert.equal(await __test.flushLikeTrigger(), null, "saving with the button off must not like anything")
+    assert.equal(site.count(), 0)
+    on = true
+    live.config({ provider: {} })
+    const result = await __test.flushLikeTrigger()
+    assert.equal(site.count(), 3, `one press sweeps the site's remaining quota: ${site.count()} (${result?.message})`)
+    live.config({ provider: {} })
+    await __test.flushLikeTrigger()
+    assert.equal(site.count(), 3, "staying on must not spend the quota again")
+    on = false
+    live.config({ provider: {} })
+    on = true
+    live.config({ provider: {} })
+    await __test.flushLikeTrigger()
+    assert.equal(site.count(), 6, "off then on is a fresh press")
+  } finally { globalThis.fetch = orig; restoreAuth() }
+})
+
+test("a plugin loaded with the button already on does not fire at startup", async () => {
+  const site = triggerSite()
+  const orig = globalThis.fetch
+  globalThis.fetch = site.fetchImpl
+  const restoreAuth = triggerAuthFile("trigger-primed")
+  try {
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "like_now" ? true : k === "like_models" ? site.targets.join(",") : null) } })
+    plugin.config({ provider: {} })
+    await __test.flushLikeTrigger()
+    assert.equal(site.count(), 0, "a restart or reload must not spend the daily quota")
+  } finally { globalThis.fetch = orig; restoreAuth() }
+})
+
+test("the settings-page button stays off when auto_likes is 0", async () => {
+  const site = triggerSite()
+  const orig = globalThis.fetch
+  globalThis.fetch = site.fetchImpl
+  const restoreAuth = triggerAuthFile("trigger-off")
+  try {
+    let on = false
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "like_now" ? on : 0) } })
+    on = true
+    plugin.config({ provider: {} })
+    const result = await __test.flushLikeTrigger()
+    assert.equal(site.count(), 0)
+    assert.equal(result.outcome, "skipped")
+  } finally { globalThis.fetch = orig; restoreAuth() }
+})
+
+test("the settings-page button without a stored token reports, never throws", async () => {
+  const site = triggerSite()
+  const orig = globalThis.fetch
+  globalThis.fetch = site.fetchImpl
+  const empty = nodePath.join(STATE_TMP, "plugin-auth-trigger-empty.json")
+  writeFileSync(empty, "{}", "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = empty
+  try {
+    let on = false
+    const plugin = await pluginFactory({ magpie: { option: (_p, k) => (k === "like_now" ? on : null) } })
+    on = true
+    plugin.config(null)
+    const result = await __test.flushLikeTrigger()
+    assert.equal(result.outcome, "failed")
+    assert.equal(site.count(), 0)
+  } finally {
+    globalThis.fetch = orig
+    if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE
+    else process.env.MODELSCOPE_AUTH_FILE = prev
+  }
+})
+
 // ── v0.3.7 regression: dedupe survives rotation, tool spellings, full auth record ──
 const { readStoredAuth } = __test
 

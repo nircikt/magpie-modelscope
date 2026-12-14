@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.3.29
+// ModelScope Magicube companion for magpie — v0.3.30
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -15,7 +15,7 @@ const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
 const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
-const UA = "modelscope/0.3.23 (+https://model\u0073cope.cn)"
+const UA = "modelscope/0.3.30 (+https://model\u0073cope.cn)"
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
 const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
@@ -26,6 +26,9 @@ const LIKE_PACING_MS = 1_200
 // One press of the card button sweeps the whole day's like quota (the site caps
 // interaction_like at 10/day); the site's own today_remain still bounds it.
 const CARD_LIKE_TARGET = 10
+// The settings-page button runs outside any host abort window: give the pool
+// read plus a full day of paced likes room, then stop on our own.
+const LIKE_TRIGGER_TIMEOUT_MS = 90_000
 const TTFB_MS = 50_000 // < host ctx.abort 55s so the clean 504 fires first
 const SSE_IDLE_MS = 45_000
 const AUTH_PATH = "/api/v1/users/login/info"
@@ -1592,6 +1595,59 @@ async function MsmoliPlusPlugin(input = {}) {
     }
   }
 
+  // ── Settings-page like button ──────────────────────────────────────────
+  // The provider settings dialog exposes no button slot in the plugin contract;
+  // its only plugin surface is 插件选项. So the like button lives there as a
+  // toggle: flipping `like_now` from off to on runs one whole-day sweep in the
+  // background, exactly like the card button. The rising edge is remembered per
+  // plugin instance, so a host restart, a re-save of unrelated settings or a
+  // plugin reload cannot spend the site's daily quota a second time.
+  const triggerSink = typeof input?.magpie?.log === "function" ? input.magpie.log
+    : typeof client?.app?.log === "function" ? client.app.log : null
+  const say = (text) => { try { triggerSink?.(text) } catch { /* a broken host logger must not break the plugin */ } }
+  let likeTriggerWasOn = optionOf(input, "like_now", false) === true
+  let likeTriggerRun = null
+  const triggerValue = (cfg) => {
+    const entry = isRecord(cfg?.provider?.[PROVIDER_ID]) ? cfg.provider[PROVIDER_ID] : {}
+    for (const v of [entry.options?.like_now, entry.like_now, cfg?.options?.like_now, cfg?.like_now]) {
+      if (v !== undefined && v !== null) return v === true || v === 1 || v === "true" || v === "on"
+    }
+    return optionOf(input, "like_now", false) === true
+  }
+  const runLikeTrigger = async () => {
+    const configured = Math.max(0, Math.floor(Number(optionOf(input, "auto_likes", 5)) || 0))
+    if (configured === 0) {
+      say("喜欢按钮：auto_likes=0，按关闭处理")
+      return { outcome: "skipped", message: "自动喜欢已关闭（auto_likes=0）" }
+    }
+    const token = readStoredToken()
+    if (!token) {
+      say("喜欢按钮：未登录，先配置 ms- 令牌")
+      return { outcome: "failed", message: "请先配置 ModelScope ms- 访问令牌" }
+    }
+    const likes = Math.max(CARD_LIKE_TARGET, configured)
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), LIKE_TRIGGER_TIMEOUT_MS)
+    try {
+      const result = await checkinCore(async () => ({ type: "api", key: token }), token, fetch, ctrl.signal, likes)
+      say(`喜欢按钮：${result.message || result.outcome}`)
+      return result
+    } catch (error) {
+      const message = safeError(error, token)
+      say(`喜欢按钮失败：${message}`)
+      return { outcome: "failed", message }
+    } finally { clearTimeout(timer) }
+  }
+  const noteLikeTrigger = (cfg) => {
+    let on = false
+    try { on = triggerValue(cfg) } catch { on = false }
+    const rising = on && !likeTriggerWasOn
+    likeTriggerWasOn = on
+    if (rising) likeTriggerRun = runLikeTrigger().catch(() => null)
+    return rising
+  }
+  __test.flushLikeTrigger = () => likeTriggerRun ?? Promise.resolve(null)
+
   return {
     config(config) {
       // A synchronous hook has no catch above it: a null argument would throw
@@ -1614,6 +1670,9 @@ async function MsmoliPlusPlugin(input = {}) {
           ...previousModels,
         },
       }
+      // The settings page's like button: a rising edge on `like_now` starts one
+      // background sweep. Never let it throw out of this synchronous hook.
+      try { noteLikeTrigger(config) } catch { /* the button must not break saving settings */ }
     },
     auth: {
       provider: PROVIDER_ID,
@@ -1630,6 +1689,12 @@ async function MsmoliPlusPlugin(input = {}) {
           label: "喜欢目标模型",
           description: "英文逗号分隔的 ModelScope 模型 ID 列表；留空则自动从实测可用目录里挑未收藏过的模型。",
           default: "",
+        },
+        {
+          key: "like_now",
+          label: "立即喜欢10次（按钮）",
+          description: "把这个开关从「关闭」切到「开启」再保存，就立刻做一次当日全部喜欢（与卡片按钮同一条路径：目标 max(10, auto_likes)，站点当日剩余次数封顶；auto_likes=0 时不动）。只在关→开这一次触发：保持开启不会重复跑，重启插件也不会自动跑；想再按一次，先关闭再开启。结果写在插件日志里。",
+          default: false,
         },
       ],
       methods: [{
