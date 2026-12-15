@@ -840,6 +840,105 @@ test("panel writes require the nonce and reject sign-in actions", async () => {
   } finally { await srv.close() }
 })
 
+// The host iframe keeps its sandbox flags after navigating to the loopback page:
+// fetch is cross-origin with Origin:"null" and the custom nonce header triggers a
+// preflight. Missing CORS/preflight turned every click into "Failed to fetch".
+test("panel CORS: opaque iframe preflight and read pass, foreign origin and Host are refused", async () => {
+  const srv = await __test.startPanelServer({ port: 0, version: "0.4.2-cors", run: async () => ({ outcome: "claimed", message: "ok" }), state: () => ({ at: "2026-01-01T00:00:00Z", outcome: "claimed", message: "ok" }) })
+  try {
+    const base = `http://127.0.0.1:${srv.port}`
+    const pre = await realFetch(base + "/api/run", { method: "OPTIONS", headers: { origin: "null", "access-control-request-method": "POST", "access-control-request-headers": "content-type,x-panel-nonce" } })
+    assert.equal(pre.status, 204, "preflight must answer before the nonce gate")
+    assert.equal(pre.headers.get("access-control-allow-origin"), "null", "opaque origin is echoed, never dropped")
+    assert.match(pre.headers.get("access-control-allow-headers") || "", /x-panel-nonce/)
+    assert.match(pre.headers.get("access-control-allow-methods") || "", /POST/)
+    assert.equal(pre.headers.get("access-control-allow-origin"), "null")
+
+    const opaque = await realFetch(base + "/api/state", { headers: { origin: "null" } })
+    assert.equal(opaque.status, 200)
+    assert.equal(opaque.headers.get("access-control-allow-origin"), "null")
+    assert.match(opaque.headers.get("vary") || "", /Origin/i)
+    assert.equal((await opaque.json()).message, "ok")
+
+    const sameOrigin = await realFetch(base + "/api/state")
+    assert.equal(sameOrigin.status, 200, "top-document GET carries no Origin and must pass")
+    assert.equal(sameOrigin.headers.get("access-control-allow-origin"), "null", "undefined Origin is never written as a header value")
+
+    const write = await realFetch(base + "/api/run", { method: "POST", headers: { origin: "null", "content-type": "application/json", "x-panel-nonce": srv.nonce }, body: JSON.stringify({ action: "likes" }) })
+    assert.equal(write.status, 200)
+    assert.equal(write.headers.get("access-control-allow-origin"), "null")
+    assert.equal((await write.json()).message, "ok")
+
+    const evil = await realFetch(base + "/api/state", { headers: { origin: "http://evil.example" } })
+    assert.equal(evil.status, 403, "named external origins are still refused")
+
+    const health = await (await realFetch(base + "/health")).json()
+    assert.equal(health.service, __test.PANEL_SERVICE)
+    assert.equal(health.version, "0.4.2-cors")
+
+    // fetch() cannot set Host; use node:http to prove the DNS-rebinding gate.
+    const { request } = await import("node:http")
+    const raw = await new Promise((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port: srv.port, path: "/api/state", method: "GET", headers: { host: `evil.example:${srv.port}` } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)) })
+      req.on("error", reject); req.end()
+    })
+    assert.equal(raw, 403, "a non-loopback Host header is refused")
+  } finally { await srv.close() }
+})
+
+test("panel page reports its real compact height and offers reload after a host reload", async () => {
+  const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }), state: () => ({}), version: "0.4.2" })
+  try {
+    const page = await (await realFetch(`http://127.0.0.1:${srv.port}/`)).text()
+    assert.ok(page.includes('method: "size"'), "service page negotiates the iframe height with the host")
+    assert.ok(page.includes("Math.max(200, Math.min(620"), "reported height is clamped to the host's service range")
+    assert.ok(page.includes("lastSize"), "same-value height reports are deduped")
+    assert.ok(page.includes("ResizeObserver"), "height follows content changes")
+    assert.ok(page.includes("重新载入") && page.includes("location.reload()"), "stale page after a host reload has a recovery button")
+    assert.ok(!page.includes("post(620)") && !page.includes("height:620"), "nothing parks the iframe at 620px")
+    const shell = readFileSync(new URL("../ui/panel.js", import.meta.url), "utf8")
+    assert.ok(!shell.includes("post(620)"), "the entry shell no longer asks the host for a 620px frame")
+    assert.ok(shell.includes("post(160)"), "pre-navigation size is compact")
+  } finally { await srv.close() }
+})
+
+test("panel answers on the IPv6 loopback too (localhost may resolve ::1 first)", async (t) => {
+  const srv = await __test.startPanelServer({ port: 0, version: "0.4.2-v6", run: async () => ({ outcome: "claimed", message: "ok" }) })
+  try {
+    let res
+    try { res = await realFetch(`http://[::1]:${srv.port}/health`) } catch { t.skip("IPv6 loopback unavailable on this host"); return }
+    assert.equal(res.status, 200)
+    assert.equal((await res.json()).version, "0.4.2-v6")
+  } finally { await srv.close() }
+})
+
+test("a matching follower takes the panel port over after the owner closes (no on-but-dead vacuum)", async () => {
+  const version = "0.4.2-follower"
+  const first = await __test.startPanelServer({ port: 0, version, followerIntervalMs: 60, run: async () => ({ outcome: "claimed", message: "one" }), state: () => ({ message: "one" }) })
+  let second
+  try {
+    second = await __test.startPanelServer({ port: first.port, version, followerIntervalMs: 60, run: async () => ({ outcome: "claimed", message: "two" }), state: () => ({ message: "two" }) })
+    assert.equal(second.reused, true, "matching service on the port -> follower")
+    assert.equal(second.owned, false, "a matching health response never grants ownership")
+    assert.equal((await (await realFetch(`http://127.0.0.1:${first.port}/api/state`)).json()).message, "one")
+    await first.close()
+    let owned = false
+    for (let i = 0; i < 60 && !owned; i++) { await new Promise((r) => setTimeout(r, 50)); owned = second.owned }
+    assert.equal(owned, true, "follower binds once the old owner releases the port")
+    const after = await (await realFetch(`http://127.0.0.1:${first.port}/api/state`)).json()
+    assert.equal(after.message, "two")
+  } finally { await second?.close?.(); await first.close().catch(() => {}) }
+})
+
+test("a foreign service on the panel port is not treated as a matching owner", async () => {
+  const { createServer } = await import("node:http")
+  const foreign = createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ service: "something-else", version: "9.9.9" })) })
+  await new Promise((resolve) => foreign.listen(0, "127.0.0.1", resolve))
+  try {
+    await assert.rejects(() => __test.startPanelServer({ port: foreign.address().port, version: "0.4.2", run: async () => ({}) }), /占用/)
+  } finally { await new Promise((resolve) => foreign.close(resolve)) }
+})
+
 test("the panel like button sweeps the site's remaining quota in one click", async () => {
   const site = triggerSite()
   const orig = globalThis.fetch
@@ -3286,7 +3385,6 @@ test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)
 })
-
 
 
 

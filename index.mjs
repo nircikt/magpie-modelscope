@@ -9,10 +9,10 @@ import { homedir } from "node:os"
 import { readFileSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from "node:fs"
 import { createHash } from "node:crypto"
 import path from "node:path"
-import { startPanelServer, PANEL_PORT } from "./src/panel-server.mjs"
+import { startPanelServer, PANEL_PORT, PANEL_SERVICE } from "./src/panel-server.mjs"
 
 const PROVIDER_ID = "msmoli-plus"
-const VERSION = "0.4.1"
+const VERSION = "0.4.2"
 const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
@@ -1909,7 +1909,7 @@ export const __test = {
   readStarred, markStarred, liveFallback, cachedCatalog, resetCatalogCache, resetLikePool, validModelId, modelPath, likePoolIds,
   confirmSpentToken,
   idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData, mergeSignals,
-  startPanelServer, PANEL_PORT,
+  startPanelServer, PANEL_PORT, PANEL_SERVICE,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
   REASONING_MODELS, CONTEXT_MAP, RATE_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, likeButtonFile, TTFB_MS, SSE_IDLE_MS,
 }

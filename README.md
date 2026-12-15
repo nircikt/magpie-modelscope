@@ -73,12 +73,13 @@ node scripts/check.mjs             # 交付自检（契约/manifest/源码卫生
 
 140 项单元测试 + 36 项交付自检；`test/live-checkin.mjs` 是可选的实机验证脚本（会真实触发登录与喜欢，谨慎使用）。`test/live-card-sweep.mjs` 实机验证卡片按钮一次扫完当日配额（打印按钮文案、PUT 次数与前后余额）。
 
-> 上面的测试/自检数量是基线说明；当前实际为 **196 项单元测试 + 46 项交付自检**，以 `npm test`、`npm run check` 的输出为准。
+> 上面的测试/自检数量是基线说明；当前实际为 **201 项单元测试 + 48 项交付自检**，以 `npm test`、`npm run check` 的输出为准。
 >
 > 插件**不向智能体暴露任何工具**（无 `tool` 钩子、无 MCP server/client/工具桥）：能力只通过 magpie 的宿主钩子（用量卡片、签到、卡片动作、模型 provider）提供。
 
 ## 变更记录
 
+- **0.4.2**：修面板实测两处症状：iframe 卡在 620px 导致大片空白（外壳不再 `post(620)`，服务页挂载后用 `ResizeObserver`+rAF+同值去重上报真实高度，夹在 200–620），以及点击/刷新报 `Failed to fetch`（宿主沙箱 iframe 的跨源 `Origin: null` 和 `x-panel-nonce` 预检此前没有 CORS 应答）；另补 `::1` 双栈绑定、`/health` 标记+版本 follower 接管（宿主热重载后不再「on 但端口无人监听」）、Host/Origin 闸、页面「重新载入」恢复按钮。测试 201 项、自检 48 项全绿。
 - **0.4.1**：按用户反馈去掉重复入口——宿主「高级」区已有「签到 ModelScope 魔粒 · 每日自动签到 / 立即签到」，面板里删掉「自动签到」按钮与 `panelRun("checkin")` 分支，只保留「立即喜欢10次」；回环服务的 `checkin` 动作直接 400 拒绝。外壳/标题/文档同步改为「立即喜欢」；面板测试改为断言「只有喜欢按钮、签到由宿主负责」。196 项测试全绿，46 项自检全绿。
 - **0.4.0**：按用户要求重做设置页交互——**删掉「自动喜欢」「喜欢目标模型」两个开关**（`auth.options` 现为空，每日自动化保持内置默认），**喜欢按钮不再是开关**：改用 magpie 的 provider 槽面板（`magpie.panels`，omniai/keyruo 同款契约）在设置对话框里放**真点击按钮**「自动签到」「立即喜欢10次」。外壳 `ui/panel.html`+`panel.js` 只负责入口与高度自适应（`_magpie/bridge.js`、size postMessage、localhost 导航）；真按钮与状态在插件回环服务页（`src/panel-server.mjs`，仅 127.0.0.1:3510，每次启动随机 nonce 校验写入、单飞 409、90s 超时、CSP/no-store）。执行走与卡片/每日签到同一条 `checkinCore`：签到=0 次喜欢，喜欢=10 次扫完站点剩余。结果落盘 `modelscope-like-button.json`。移除 0.3.30–0.3.32 的 `like_now` 开关与上升沿触发代码。新增 6 项面板回归（真 HTTP：页面双按钮+nonce、无 nonce 403/未知动作 400、一次点击扫完剩余、签到不花喜欢、并发 409、仅宿主目录才绑端口），自检改 6 项面板断言。196 项测试全绿，46 项自检全绿。
 

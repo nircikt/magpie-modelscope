@@ -25,7 +25,9 @@
     const base = "http://localhost:3510/"
     const go = (action) => {
       document.getElementById("entry-likes").disabled = true
-      post(620)
+      // Compact pre-navigation height; the service page reports its real height
+      // after mount. Never leave the iframe parked at the old hard-coded 620px.
+      post(160)
       location.replace(base + "?run=" + action)
     }
     document.getElementById("entry-likes").disabled = false

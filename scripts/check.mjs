@@ -92,8 +92,10 @@ ok("shell carries only the like button — sign-in is the host's 高级 entry", 
 const shellJs = readFileSync(path.join(root, "ui/panel.js"), "utf8")
 ok("shell clicks navigate to the loopback service", shellJs.includes("localhost:3510") && shellJs.includes("?run="))
 const svcSrc = readFileSync(path.join(root, "src/panel-server.mjs"), "utf8")
-ok("panel service binds loopback only", svcSrc.includes('"127.0.0.1"'))
+ok("panel service binds loopback only", svcSrc.includes('"127.0.0.1"') && svcSrc.includes('"::1"') && !svcSrc.includes("0.0.0.0"))
 ok("loopback service exposes only the like action", svcSrc.includes('action !== "likes"') && !svcSrc.includes('action === "checkin"'))
+ok("panel answers opaque-origin CORS and preflight before the nonce gate", svcSrc.includes('"access-control-allow-origin": origin || "null"') && svcSrc.includes("OPTIONS") && svcSrc.includes('"access-control-allow-headers"'))
+ok("panel page negotiates a compact height and never parks at 620", svcSrc.includes("ResizeObserver") && svcSrc.includes("lastSize") && !shellJs.includes("post(620)"))
 // One press of the card button must sweep the day's quota, not one like per
 // press. The mock site caps remaining at 3, so a correct sweep fires 3 PUTs
 // even though auto_likes is 1.
