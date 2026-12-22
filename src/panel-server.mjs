@@ -64,6 +64,18 @@ button:disabled{opacity:.45;cursor:default}
 <p class="meta" id="meta"></p>
 <script nonce="${scriptNonce}">
 (() => {
+  // The host takes a panel as broken unless its frame says hello within 10 s
+  // of the load (pluginpages.js HELLO_MS). The entry page's bridge normally
+  // says it, but this page is where a frame lands after the entry page's
+  // rescue redirect, and a sandboxed frame can fail to fetch bridge.js at all
+  // (WebView2's out-of-process iframes: the document arrives, its
+  // subresources are refused), so the panel page says hello itself. The host
+  // answers for the message's own source, whatever its origin; the answer is
+  // the theme, which this page doesn't need. A second one at 1.5 s covers a
+  // host that arms the timer again on navigation.
+  var hello = function(){ try { parent.postMessage({ magpie: 1, id: 1, method: "hello" }, "*") } catch (e) {} }
+  hello()
+  setTimeout(hello, 1500)
   var nonce = document.body.dataset.nonce
   var version = document.body.dataset.version
   var $ = function(id){ return document.getElementById(id) }

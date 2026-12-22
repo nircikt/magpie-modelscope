@@ -10,6 +10,11 @@ import pluginFactory, { __test } from "../index.mjs"
 
 const json = (obj, status = 200, headers = {}) => new Response(JSON.stringify(obj), { status, headers })
 const STATE_TMP = mkdtempSync(nodePath.join(tmpdir(), "msmoli-panel-test-"))
+// Keep the plugin's starred/state cache inside the test's own directory: the
+// panel tests drive the real task engine, and the default state dir is the
+// reader's ~/.config/magpie — a suite that wrote there would exhaust its fake
+// 12-model pool after a few runs and then fail on the reader's real machine.
+process.env.MODELSCOPE_STATE_DIR = STATE_TMP
 
 // The provider dialog has one real click button in the provider-slot panel
 // (magpie.panels): the shell navigates the iframe to the loopback service, whose
@@ -142,10 +147,19 @@ test("panel page reports its real compact height and offers reload after a host 
     assert.ok(page.includes("ResizeObserver"), "height follows content changes")
     assert.ok(page.includes("重新载入") && page.includes("location.reload()"), "stale page after a host reload has a recovery button")
     assert.ok(!page.includes("post(620)") && !page.includes("height:620"), "nothing parks the iframe at 620px")
+    assert.ok(page.includes('method: "hello"'), "the loopback page says hello itself, so a frame that lost the bridge is not judged dead")
+    assert.ok(page.includes("setTimeout(hello, 1500)"), "a second hello covers a host that arms the watchdog again on navigation")
     const shell = readFileSync(new URL("../ui/panel.js", import.meta.url), "utf8")
     assert.ok(!shell.includes("post(620)"), "the entry shell no longer asks the host for a 620px frame")
     assert.ok(shell.includes("post(160)"), "pre-navigation size is compact")
+    assert.ok(shell.includes("rescue?.remove()"), "a bridge that answered takes the rescue redirect away")
   } finally { await srv.close() }
+})
+
+test("entry shell keeps a script-free rescue when the host bridge never loads", async () => {
+  const html = readFileSync(new URL("../ui/panel.html", import.meta.url), "utf8")
+  assert.match(html, /id="bridge-fallback"[^>]*http-equiv="refresh"[^>]*localhost:3510/, "meta refresh reaches the service without any script")
+  assert.ok(html.includes("_magpie/bridge.js"), "the bridge is still the normal path")
 })
 
 test("panel answers on the IPv6 loopback too (localhost may resolve ::1 first)", async (t) => {

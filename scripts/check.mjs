@@ -110,6 +110,9 @@ const shellHtml = readFileSync(path.join(root, "ui/panel.html"), "utf8")
 ok("shell loads the host bridge and external logic", shellHtml.includes("_magpie/bridge.js") && shellHtml.includes("panel.js"))
 ok("shell carries the truthful sign-in + like entry button", shellHtml.includes("立即签到 + 喜欢10次") && !shellHtml.includes("自动签到"))
 const shellJs = readFileSync(path.join(root, "ui/panel.js"), "utf8")
+ok("shell rescues itself with a script-free redirect when the bridge never runs",
+  /id="bridge-fallback"[^>]*http-equiv="refresh"[^>]*localhost:3510/.test(shellHtml) &&
+  shellJs.includes("bridge-fallback") && shellJs.includes("rescue?.remove()"))
 ok("shell clicks navigate to the loopback service", shellJs.includes("localhost:3510") && shellJs.includes("?run="))
 ok("shell port matches PANEL_PORT", shellJs.includes(`localhost:${T.PANEL_PORT}/`))
 const svcSrc = readFileSync(path.join(root, "src/panel-server.mjs"), "utf8")
@@ -121,6 +124,8 @@ ok("panel page copy discloses the sign-in side effect", svcSrc.includes("一次�
 ok("panel scripts use a per-response nonce, never unsafe-inline", svcSrc.includes("cspFor(scriptNonce)") && !/script-src 'unsafe-inline'/.test(svcSrc))
 ok("panel hands off across versions by service marker, not exact version", svcSrc.includes("sameService(current)") && !svcSrc.includes("h?.version === version"))
 ok("panel page negotiates a compact height and never parks at 620", svcSrc.includes("ResizeObserver") && svcSrc.includes("lastSize") && !shellJs.includes("post(620)"))
+ok("panel page says hello itself (host marks a silent panel broken after 10 s)",
+  /method: "hello"/.test(svcSrc) && svcSrc.includes('parent.postMessage({ magpie: 1, id: 1, method: "hello" }'))
 // One press of the card button must sweep the day's quota, not one like per
 // press. The mock site caps remaining at 3, so a correct sweep fires 3 PUTs
 // even though auto_likes is 1.

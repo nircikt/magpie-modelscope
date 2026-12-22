@@ -8,16 +8,16 @@ ModelScope 魔粒 provider plugin for magpie：模型调用、魔粒用量卡片
 
 ```powershell
 magpie plugin rm modelscope
-magpie plugin add github:nircikt/magpie-modelscope#v0.4.4
+magpie plugin add github:nircikt/magpie-modelscope#v0.4.5
 magpie provider on msmoli-plus
 # 仅全新安装（从未登录过）需要：
 # magpie plugin login msmoli-plus api
 ```
 
 - `rm` 用包短名 `modelscope`：实测命中任意已装版本（0.4.1–0.4.3 升级路径均可用）；直接写 `github:nircikt/magpie-modelscope` 或带 `#sha` 的完整 spec 会报 `no plugin`，写死某一版旧 SHA 更会失效。
-- `add` 的 `#v0.4.4` 指向 annotated tag；要钉死 commit，用该 tag 的 SHA（`git rev-parse v0.4.4^{commit}`，或 Release 页给出的完整 SHA），例如 `github:nircikt/magpie-modelscope#<40位SHA>`。每个 Release 的说明里都附有当次的钉死命令。
+- `add` 的 `#v0.4.5` 指向 annotated tag；要钉死 commit，用该 tag 的 SHA（`git rev-parse v0.4.5^{commit}`，或 Release 页给出的完整 SHA），例如 `github:nircikt/magpie-modelscope#<40位SHA>`。每个 Release 的说明里都附有当次的钉死命令。
 - 升级已登录账号不需要重新 `login`；`add` 后执行一次 `magpie provider on msmoli-plus`，确保供应商开关是 on（0.4.4 实机升级时 add 后条目在但开关需要重开）。
-- 验证：`magpie plugin list`（应显示 `(modelscope 0.4.4) on`、`msmoli-plus (ModelScope 魔粒, 13 models) signed in`）、`magpie providers`、`magpie quota refresh msmoli-plus`、`magpie provider test msmoli-plus Qwen/Qwen3.8-27B`（带明确模型名，避免无参探测被限流误判）、网关 SSE 实测。
+- 验证：`magpie plugin list`（应显示 `(modelscope 0.4.5) on`、`msmoli-plus (ModelScope 魔粒, 13 models) signed in`）、`magpie providers`、`magpie quota refresh msmoli-plus`、`magpie provider test msmoli-plus Qwen/Qwen3.8-27B`（带明确模型名，避免无参探测被限流误判）、网关 SSE 实测。
 
 ## 模型集：实测可用，不随目录腐烂
 
@@ -46,6 +46,7 @@ Provider 对话框的面板只有一个真点击按钮「立即签到 + 喜欢10
 
 面板服务只监听 `127.0.0.1` / `::1` 的回环端口 3510：
 
+- **10 秒 hello 看门狗**：宿主对每个面板 frame 起 10 秒计时（`HELLO_MS`），期间没收到 `hello` 就把面板换成「已停止工作 / 页面没有响应」。入口页加载宿主桥时由桥发 hello；一旦 frame 导航到本机服务页，那个文档没有桥，所以服务页**自己**发 hello（首帧一次、1.5 秒后再补一次）——宿主按 frame 的 `contentWindow` 认消息，不认来源。入口页另有一条无脚本救生索：`<meta http-equiv="refresh" content="4; url=http://localhost:3510/">`；桥正常时 `panel.js` 在 `magpie.ready` 后立即删掉它，桥没跑起来时 4 秒后自动导航，赶在 10 秒判定之前。
 - 读 `/api/state` 与写 `/api/run` 都必须带本次启动的 `x-panel-nonce`（宿主沙箱 iframe 的 `Origin: null` 只用于 CORS 放行，不再单独作为鉴权——别的网站的沙箱 iframe 同样带 `Origin: null`，但没有 nonce 只能拿到 403）。
 - 页面 CSP 用逐响应的 `script-src 'nonce-…'`，不再有 `unsafe-inline` 脚本。
 - 热重载/升级交接按服务标记（`/health.service`）识别同服务的旧实例并跟随重绑，不要求版本号完全相等；版本只作诊断。`/health` 返回 `{service, version, startedAt, pid}`。
@@ -55,8 +56,8 @@ Provider 对话框的面板只有一个真点击按钮「立即签到 + 喜欢10
 
 ```powershell
 node scripts/check.mjs                    # 交付自检（版本一致、模型实测证据、401 契约、面板 CORS/nonce/CSP、轮换记录形状…）
-node --test --test-force-exit test/plugin.test.mjs test/panel.test.mjs   # 211 项单元/回归测试
-node scripts/verify-release.mjs . v0.4.4 github:nircikt/magpie-modelscope#<sha>   # 发布后七门验证
+node --test --test-force-exit test/plugin.test.mjs test/panel.test.mjs   # 213 项单元/回归测试
+node scripts/verify-release.mjs . v0.4.5 github:nircikt/magpie-modelscope#<sha>   # 发布后七门验证
 ```
 
 - 测试分两个域文件：`test/plugin.test.mjs`（核心：目录/奖励/轮换/看门狗/池/面板运行逻辑）与 `test/panel.test.mjs`（面板服务真实 HTTP）。套件通过 `__test.setLikePacing` 把 1.2s 的真实节拍在测试里缩到 5ms，并用 `--test-force-exit` 忽略常驻 unref 句柄，整套从 ~122s 降到 ~6s。

@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 0.4.5 — 2026-12-23：面板不再被判「已停止工作 / 页面没有响应」
+
+宿主对每个面板 frame 都起 10 秒看门狗（`internal/gui/assets/pluginpages.js` 的 `HELLO_MS`）：frame 里的文档必须在这段时间内通过 `_magpie/bridge.js` 发一句 `hello`，否则整块面板被替换成「{面板名} 已停止工作 / {面板名} 的页面没有响应 / 重试」，而且这个判定会一直粘着，直到点「重试」。本插件的面板此前是一条链：入口页加载 `_magpie/bridge.js` → 用户点按钮 → `location.replace` 到 `localhost:3510` 的本机服务页。链上任何一环没跑（桥的脚本被子框架拒绝、OOPIF 子资源失败、入口脚本没执行），面板就在 10 秒后变成错误卡；导航到服务页之后，那个文档根本没有桥，只能等死。
+
+修复分两层，都不依赖宿主改行为：
+
+1. **服务页自己说 hello**：`src/panel-server.mjs` 生成的面板页在首帧直接 `parent.postMessage({magpie:1,id:1,method:"hello"})`，1.5 秒后再补一句。宿主只按 `event.source === frame.contentWindow` 认帧，不认来源，所以从 `localhost:3510` 说 hello 同样有效；这是「frame 已经导航到本机服务页」时的唯一活路。
+2. **入口页留一条无脚本救生索**：`ui/panel.html` 增加 `<meta id="bridge-fallback" http-equiv="refresh" content="4; url=http://localhost:3510/">`。桥可用时 `ui/panel.js` 在 `magpie.ready` 之后立刻把这条 meta 删掉，交互与 0.4.4 完全一致；桥没加载（脚本没执行）时，meta 在 4 秒时把 frame 带到服务页，正好赶在 10 秒看门狗之前由第 1 层发出 hello。
+
+验证：`check.mjs` 71 项（新增「救生索存在」「服务页自己 hello」两项）、`node --test test/plugin.test.mjs test/panel.test.mjs` 213 项全绿（新增入口救生索回归）。真机效果：面板打开即显示服务页（或入口页，桥正常时），不再出现「已停止工作」。
+
+顺手修掉套件自身的状态泄漏：`test/panel.test.mjs` 没有设 `MODELSCOPE_STATE_DIR`，面板用例驱动真实任务引擎时会把「已点过喜欢」写进读者的 `~/.config/magpie/modelscope-starred.json`，同一进程反复跑几轮后假的 12 个目标全被判为已点，面板用例开始稳定失败（本轮实见 213→211）。现在用例把状态目录一并放进自己的临时目录。
+
 ## 0.4.4 — 2026-12-23：按审计 #586 修复全部 26 项
 
 **P0 模型集**

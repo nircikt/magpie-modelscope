@@ -7,6 +7,12 @@
 // the ?run= hint only replays the click the user just made, once, on the service.
 (async () => {
   const status = document.getElementById("status")
+  // panel.html carries a script-free rescue: if this file or the host bridge
+  // never runs, a meta refresh takes the frame to the loopback page, which
+  // says hello itself. Once the bridge has answered, the rescue must not fire
+  // under the reader: drop it. If the bridge is missing (its subresource
+  // failed), leave it to save the panel from the host's 10 s watchdog.
+  const rescue = document.getElementById("bridge-fallback")
   const post = (height) => {
     try { parent.postMessage({ magpie: 1, method: "size", params: { height } }, "*") } catch {}
   }
@@ -19,6 +25,7 @@
   }
   try {
     await magpie.ready
+    rescue?.remove()
     // GUI provider IDs are namespaced by the host; auth storage uses msmoli-plus.
     const id = String(magpie.context?.provider?.id || "")
     if (!id.startsWith("msmoli")) throw new Error("请在 ModelScope 魔粒 设置中打开喜欢入口")
@@ -33,5 +40,11 @@
     document.getElementById("entry-likes").disabled = false
     document.getElementById("entry-likes").onclick = () => go("likes")
     fit()
-  } catch (error) { status.textContent = String(error?.message || error); fit() }
+  } catch (error) {
+    // A bridge that loaded has already said hello (the host's watchdog is
+    // satisfied), so the rescue would only take a working entry page away.
+    if (typeof magpie !== "undefined") rescue?.remove()
+    status.textContent = String(error?.message || error)
+    fit()
+  }
 })()
