@@ -1,0 +1,336 @@
+{
+  "measuredAt": "2026-12-22T16:17:15.733Z",
+  "script": "scripts/measure-models.mjs",
+  "source": {
+    "catalog": "https://api-inference.modelscope.cn/v1/models",
+    "chat": "https://api-inference.modelscope.cn/v1/chat/completions (max_tokens 4, no tools)",
+    "rate": "https://modelscope.cn/api/v1/inference/list_model_providers?ModelId=<id>",
+    "context": "https://modelscope.cn/api/v1/models/<id>/repo?FilePath=config.json"
+  },
+  "catalogCount": 43,
+  "summary": {
+    "live": 13,
+    "throttled": 2,
+    "unavailable": 21,
+    "other": 7
+  },
+  "live": [
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "MiniMax/MiniMax-M1-80k",
+    "mistralai/Mistral-Large-Instruct-2407",
+    "opencompass/CompassJudger-1-32B-Instruct",
+    "Qwen/Qwen3.8-27B",
+    "Qwen/Qwen3.8-Flash-Next",
+    "Qwen/Qwen4-35B-A3B",
+    "Shanghai_AI_Laboratory/Intern-S2-Preview",
+    "XGenerationLab/XiYanSQL-QwenCoder-32B-2412",
+    "XGenerationLab/XiYanSQL-QwenCoder-32B-2504",
+    "XingChen-AGI/Xing4.0-29B-A4B",
+    "XingChen-AGI/Xing4.0-29B-Intent",
+    "XingChen-AGI/Xing4.1-Preview"
+  ],
+  "throttled": [
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "ZhipuAI/GLM-4.7-Flash"
+  ],
+  "unavailable": [
+    "deepseek-ai/DeepSeek-V4-Flash-0731",
+    "deepseek-ai/DeepSeek-V4-Pro",
+    "deepseek-ai/DeepSeek-V4-Pro-0813",
+    "deepseek-ai/DeepSeek-V4.1-Flash",
+    "meituan-longcat/LongCat-Flash-Lite",
+    "MiniMax/MiniMax-M3",
+    "moonshotai/Kimi-K3.1-Pro",
+    "nex-agi/Nex-N2.5-mini",
+    "nex-agi/Nex-N2.5-Pro",
+    "PaddlePaddle/ERNIE-4.5-0.3B-PT",
+    "PaddlePaddle/ERNIE-4.5-21B-A3B-PT",
+    "PaddlePaddle/ERNIE-4.5-300B-A47B-PT",
+    "PaddlePaddle/ERNIE-4.5-VL-28B-A3B-PT",
+    "Qwen/Qwen3.5-122B-A10B",
+    "Qwen/Qwen3.5-27B",
+    "Qwen/Qwen3.5-35B-A3B",
+    "Qwen/Qwen3.5-397B-A17B",
+    "stepfun-ai/Step-3.5-Flash",
+    "stepfun-ai/Step-3.7-Flash",
+    "stepfun-ai/Step-5-Preview",
+    "ZhipuAI/GLM-5.2"
+  ],
+  "noAccess": [
+    "early-access/EA-29B-A4B",
+    "MedAIBase/AntAngelMed",
+    "MusePublic/Qwen-Image-Edit",
+    "OpenGVLab/InternVL3_5-241B-A28B",
+    "Qwen/Qwen-Image-Edit",
+    "Shanghai_AI_Laboratory/Intern-S1",
+    "Shanghai_AI_Laboratory/Intern-S1-mini"
+  ],
+  "results": {
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+      "status": 200,
+      "class": "live"
+    },
+    "MiniMax/MiniMax-M1-80k": {
+      "status": 200,
+      "class": "live"
+    },
+    "mistralai/Mistral-Large-Instruct-2407": {
+      "status": 200,
+      "class": "live"
+    },
+    "opencompass/CompassJudger-1-32B-Instruct": {
+      "status": 200,
+      "class": "live"
+    },
+    "Qwen/Qwen3.8-27B": {
+      "status": 200,
+      "class": "live"
+    },
+    "Qwen/Qwen3.8-Flash-Next": {
+      "status": 200,
+      "class": "live"
+    },
+    "Qwen/Qwen4-35B-A3B": {
+      "status": 200,
+      "class": "live"
+    },
+    "Shanghai_AI_Laboratory/Intern-S2-Preview": {
+      "status": 200,
+      "class": "live"
+    },
+    "XGenerationLab/XiYanSQL-QwenCoder-32B-2412": {
+      "status": 200,
+      "class": "live"
+    },
+    "XGenerationLab/XiYanSQL-QwenCoder-32B-2504": {
+      "status": 200,
+      "class": "live"
+    },
+    "XingChen-AGI/Xing4.0-29B-A4B": {
+      "status": 200,
+      "class": "live"
+    },
+    "XingChen-AGI/Xing4.0-29B-Intent": {
+      "status": 200,
+      "class": "live"
+    },
+    "XingChen-AGI/Xing4.1-Preview": {
+      "status": 200,
+      "class": "live"
+    },
+    "deepseek-ai/DeepSeek-V4-Flash-0731": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "deepseek-ai/DeepSeek-V4-Pro": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "deepseek-ai/DeepSeek-V4-Pro-0813": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+      "status": 429,
+      "class": "throttled"
+    },
+    "early-access/EA-29B-A4B": {
+      "status": 403,
+      "class": "no_access"
+    },
+    "MedAIBase/AntAngelMed": {
+      "status": 401,
+      "class": "no_access"
+    },
+    "meituan-longcat/LongCat-Flash-Lite": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "MiniMax/MiniMax-M3": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "moonshotai/Kimi-K3.1-Pro": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "MusePublic/Qwen-Image-Edit": {
+      "status": 403,
+      "class": "no_access"
+    },
+    "nex-agi/Nex-N2.5-mini": {
+      "status": 404,
+      "class": "unavailable"
+    },
+    "nex-agi/Nex-N2.5-Pro": {
+      "status": 404,
+      "class": "unavailable"
+    },
+    "OpenGVLab/InternVL3_5-241B-A28B": {
+      "status": 401,
+      "class": "no_access"
+    },
+    "PaddlePaddle/ERNIE-4.5-0.3B-PT": {
+      "status": 401,
+      "class": "unavailable"
+    },
+    "PaddlePaddle/ERNIE-4.5-21B-A3B-PT": {
+      "status": 401,
+      "class": "unavailable"
+    },
+    "PaddlePaddle/ERNIE-4.5-300B-A47B-PT": {
+      "status": 401,
+      "class": "unavailable"
+    },
+    "PaddlePaddle/ERNIE-4.5-VL-28B-A3B-PT": {
+      "status": 401,
+      "class": "unavailable"
+    },
+    "Qwen/Qwen-Image-Edit": {
+      "status": 403,
+      "class": "no_access"
+    },
+    "Qwen/Qwen3.5-122B-A10B": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "Qwen/Qwen3.5-27B": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "Qwen/Qwen3.5-35B-A3B": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "Qwen/Qwen3.5-397B-A17B": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "Shanghai_AI_Laboratory/Intern-S1": {
+      "status": 401,
+      "class": "no_access"
+    },
+    "Shanghai_AI_Laboratory/Intern-S1-mini": {
+      "status": 401,
+      "class": "no_access"
+    },
+    "stepfun-ai/Step-3.5-Flash": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "stepfun-ai/Step-3.7-Flash": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "stepfun-ai/Step-5-Preview": {
+      "status": 400,
+      "class": "unavailable"
+    },
+    "ZhipuAI/GLM-4.7-Flash": {
+      "status": 429,
+      "class": "throttled"
+    },
+    "ZhipuAI/GLM-5.2": {
+      "status": 400,
+      "class": "unavailable"
+    }
+  },
+  "vendor": {
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+      "rate": {
+        "CostTier": "ultra",
+        "EstimatedMagicGrainCost": 2
+      },
+      "context": 1048576
+    },
+    "MiniMax/MiniMax-M1-80k": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 10240000
+    },
+    "mistralai/Mistral-Large-Instruct-2407": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 131072
+    },
+    "opencompass/CompassJudger-1-32B-Instruct": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 32768
+    },
+    "Qwen/Qwen3.8-27B": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 262144
+    },
+    "Qwen/Qwen3.8-Flash-Next": {
+      "rate": {
+        "CostTier": "ultra",
+        "EstimatedMagicGrainCost": 2
+      },
+      "context": 262144
+    },
+    "Qwen/Qwen4-35B-A3B": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 1048576
+    },
+    "Shanghai_AI_Laboratory/Intern-S2-Preview": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 262144
+    },
+    "XGenerationLab/XiYanSQL-QwenCoder-32B-2412": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 32768
+    },
+    "XGenerationLab/XiYanSQL-QwenCoder-32B-2504": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 32768
+    },
+    "XingChen-AGI/Xing4.0-29B-A4B": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 262144
+    },
+    "XingChen-AGI/Xing4.0-29B-Intent": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 262144
+    },
+    "XingChen-AGI/Xing4.1-Preview": {
+      "rate": {
+        "CostTier": "standard",
+        "EstimatedMagicGrainCost": 1
+      },
+      "context": 1048576
+    }
+  },
+  "note": "Only class=live ids may be exposed in LIVE_MODELS. throttled = 429 even after a 30s retry (inconclusive, not exposed); unavailable = vendor says no provider / unsupported / not found; no_access = 401/403 for this account. Re-run scripts/measure-models.mjs to refresh; never hand-add an id."
+}

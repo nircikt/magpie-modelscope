@@ -5,6 +5,10 @@ import pluginFactory, { __test } from "../index.mjs"
 
 const { tokenOf, okEnvelope, catalogFrom, todayCN, datePart, parseBeijingTime, summarize, safeError, cookieJarFrom, parseSetCookie, listOf, runTasks, unauthorizedOf, earnedOf, PROVIDER_ID, API_BASE } = __test
 
+// The suite used to spend ~120s in real 1.2s like-pacing sleeps. Keep a fast
+// pacing by default; the one test that needs a real pacing window raises it.
+__test.setLikePacing(5)
+
 const SITE = "https://model\u0073cope.cn"
 
 test("accepts only a string API token with the expected prefix", () => {
@@ -28,25 +32,26 @@ test("recognizes API response envelopes without accepting unmarked bodies", () =
 
 test("normalizes live model list and preserves a fallback model", () => {
   const catalog = catalogFrom({ data: [
-    { id: "Qwen/Qwen3.5-35B-A3B", name: "千问3.5" },
-    { id: "Qwen/Qwen3.5-35B-A3B", name: "duplicate" },
+    { id: "Qwen/Qwen3.8-Flash-Next", name: "千问3.5" },
+    { id: "Qwen/Qwen3.8-Flash-Next", name: "duplicate" },
     { id: "deepseek-ai/DeepSeek-V4.1-Flash-1017", name: "DS" },
     { id: "org/not-usable", name: "filtered out" },
     { id: "bad\nmodel" },
     { id: 4 },
     null,
   ] })
-  assert.equal(catalog["Qwen/Qwen3.5-35B-A3B"].name, "千问3.5")
+  assert.equal(catalog["Qwen/Qwen3.8-Flash-Next"].name, "千问3.5")
   assert.equal(catalog["deepseek-ai/DeepSeek-V4.1-Flash-1017"].name, "DS")
   assert.equal(catalog["org/not-usable"], undefined)
   assert.ok(catalog[__test.DEFAULT_MODEL])
-  assert.equal(Object.keys(catalog).length, 2)
+  // two measured live ids from the payload + the always-present DEFAULT_MODEL
+  assert.equal(Object.keys(catalog).length, 3)
 })
 
 test("catalog falls back to the measured live set when every id is filtered", () => {
   const catalog = catalogFrom({ data: [{ id: "org/only-unusable" }] })
   assert.ok(Object.keys(catalog).length >= __test.LIVE_MODELS.length - 1)
-  assert.ok(catalog["Qwen/Qwen3.5-35B-A3B"])
+  assert.ok(catalog["Qwen/Qwen3.8-Flash-Next"])
 })
 
 test("uses Beijing calendar date regardless of host timezone", () => {
@@ -154,7 +159,15 @@ test("reports a negative balance instead of clamping it to zero", () => {
 test("rejects malformed usage payload rather than reporting zero", () => {
   assert.throws(() => summarize({ success: true, data: {} }, { success: true, data: { records: [] } }), /余额接口格式/)
   assert.throws(() => summarize({ success: true, data: { available_balance: 0 } }, { success: true, data: { records: "bad" } }), /流水接口格式/)
-  assert.throws(() => summarize({ success: true, data: { available_balance: 0 } }, { success: true, data: { records: [{ type: "EARN", gmt_created: todayCN() }] } }), /total_amount/)
+  // One malformed ledger row must not take the whole usage card down: it is
+  // skipped, the balance stays readable, and the note says rows were left out.
+  const s = summarize(
+    { success: true, data: { available_balance: 12 } },
+    { success: true, data: { records: [{ type: "EARN", gmt_created: todayCN() }, { type: "EARN", total_amount: 5, gmt_created: todayCN() }] } },
+  )
+  assert.equal(s.balance, "12 魔粒可用")
+  assert.match(s.windows[0].display, /1 条流水金额异常/)
+  assert.match(s.windows[0].display, /入账 5/)
 })
 
 test("redacts a token if an upstream error echoes it", () => {
@@ -374,11 +387,11 @@ test("duplicateOf recognizes the already-starred business code and text", () => 
 
 test("modelEntry declares reasoning only for measured reasoning models", () => {
   for (const id of REASONING_MODELS) assert.equal(modelEntry(id).capabilities.reasoning, true, id)
-  assert.equal(modelEntry("ZhipuAI/GLM-5.2").capabilities.reasoning, false)
-  assert.equal(modelEntry("Qwen/Qwen3.5-35B-A3B").capabilities.reasoning, true)
+  assert.equal(modelEntry("XingChen-AGI/Xing4.1-Preview").capabilities.reasoning, false)
+  assert.equal(modelEntry("Qwen/Qwen3.8-Flash-Next").capabilities.reasoning, true)
   // apiId legacy field is gone; api.id carries the upstream id
-  assert.equal(modelEntry("Qwen/Qwen3.5-35B-A3B").apiId, undefined)
-  assert.equal(modelEntry("Qwen/Qwen3.5-35B-A3B").api.id, "Qwen/Qwen3.5-35B-A3B")
+  assert.equal(modelEntry("Qwen/Qwen3.8-Flash-Next").apiId, undefined)
+  assert.equal(modelEntry("Qwen/Qwen3.8-Flash-Next").api.id, "Qwen/Qwen3.8-Flash-Next")
 })
 
 test("runTasks skips already-starred targets, remembers them, and still counts fresh ones", async () => {
@@ -407,11 +420,11 @@ test("runTasks skips already-starred targets, remembers them, and still counts f
 })
 
 test("likeCandidates excludes previously starred models", async () => {
-  markStarred("ms-" + "pool-token", ["Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3.8-27B"])
+  markStarred("ms-" + "pool-token", ["Qwen/Qwen3.8-Flash-Next", "Qwen/Qwen3.8-27B"])
   const starred = readStarred("ms-" + "pool-token")
   const fetchImpl = async () => json({ data: [] })
   const pool = await likeCandidates({ input: {} }, starred, fetchImpl)
-  assert.ok(!pool.includes("Qwen/Qwen3.5-35B-A3B"))
+  assert.ok(!pool.includes("Qwen/Qwen3.8-Flash-Next"))
   assert.ok(!pool.includes("Qwen/Qwen3.8-27B"))
   assert.ok(pool.length > 0)
 })
@@ -425,7 +438,7 @@ test("provider.models marks fellBack and returns the full live set when the cata
     const models = await plugin.provider.models(null, { auth: { type: "api", key: "ms-" + "test-token" } })
     assert.equal(models[FELL_BACK], true)
     assert.ok(Object.keys(models).length >= __test.LIVE_MODELS.length - 1)
-    assert.ok(models["Qwen/Qwen3.5-35B-A3B"])
+    assert.ok(models["Qwen/Qwen3.8-Flash-Next"])
   } finally {
     globalThis.fetch = originalFetch
     resetCatalogCache()
@@ -603,7 +616,7 @@ test("modelEntry carries measured context, unknown models stay 0", () => {
   assert.equal(modelEntry("MiniMax/MiniMax-M1-80k").limit.context, 80000)
   assert.equal(modelEntry("deepseek-ai/DeepSeek-V4.1-Flash-1017").limit.context, 1048576)
   assert.equal(modelEntry("some/Unknown-Model").limit.context, 0)
-  assert.equal(CONTEXT_MAP["ZhipuAI/GLM-4.7-Flash"], 202752)
+  assert.equal(CONTEXT_MAP["XingChen-AGI/Xing4.0-29B-A4B"], 262144)
 })
 
 test("nameFromInfo extracts the account name defensively", () => {
@@ -633,7 +646,7 @@ function siteMock(name) {
     if (url.endsWith("/magicubes/balance")) return json({ success: true, data: { available_balance: 7 } })
     if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 3, today_used: 2, amount: 2 }] })
     if (url.includes("/transactions")) return json({ success: true, data: { records: [], total: 0, page_size: 50 } })
-    if (url.endsWith("/models")) return json({ data: [{ id: "Qwen/Qwen3.8-27B" }, { id: "ZhipuAI/GLM-5.2" }] })
+    if (url.endsWith("/models")) return json({ data: [{ id: "Qwen/Qwen3.8-27B" }, { id: "XingChen-AGI/Xing4.1-Preview" }] })
     if (url.includes("/stars")) return json({ Code: 200, Success: true })
     return json({ success: true, data: {} })
   }
@@ -780,232 +793,7 @@ test("the scheduled daily checkin still honours auto_likes", async () => {
   } finally { globalThis.fetch = orig }
 })
 
-// The provider dialog has one real click button in the provider-slot panel
-// (magpie.panels): the shell navigates the iframe to the loopback service, whose
-// button POSTs /api/run. Sign-in stays with the host's 高级 → 立即签到 entry.
-// These tests drive that service over real HTTP on an ephemeral port.
-function triggerSite(remain = 3) {
-  let puts = 0
-  const targets = Array.from({ length: 12 }, (_, i) => `Qwen/Trigger-Target-${i + 1}`)
-  const fetchImpl = async (url, init = {}) => {
-    if (url.endsWith("/login/info")) return json({ success: true })
-    if (url.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: remain, today_used: puts, amount: 2 }] })
-    if (url.includes("/stars") && init.method === "PUT") { puts++; return json({ Code: 200, Success: true }) }
-    return json({ success: true, data: {} })
-  }
-  return { fetchImpl, targets, count: () => puts }
-}
-
-function triggerAuthFile(name) {
-  const file = nodePath.join(STATE_TMP, `plugin-auth-${name}.json`)
-  writeFileSync(file, JSON.stringify({ "msmoli-plus": { type: "api", key: "ms-" + `${name}-token` } }), "utf8")
-  const prev = process.env.MODELSCOPE_AUTH_FILE
-  process.env.MODELSCOPE_AUTH_FILE = file
-  return () => { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
-}
-
-// Panel HTTP must use the REAL fetch: these tests replace globalThis.fetch with
-// a site mock, which would otherwise swallow the loopback calls too.
-const realFetch = globalThis.fetch.bind(globalThis)
-const panelPost = (srv, action) => realFetch(`http://127.0.0.1:${srv.port}/api/run`, {
-  method: "POST",
-  headers: { "content-type": "application/json", "x-panel-nonce": srv.nonce },
-  body: JSON.stringify({ action }),
-})
-
-test("the provider panel keeps ONLY the like button — sign-in is the host's job", async () => {
-  const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }), state: () => ({ at: "2026-01-01T00:00:00Z", outcome: "claimed", message: "ok" }), version: "0.4.1" })
-  try {
-    const base = `http://127.0.0.1:${srv.port}`
-    const page = await (await realFetch(base + "/")).text()
-    assert.ok(page.includes("立即喜欢10次"), "the like click button is on the panel page")
-    assert.ok(!page.includes("自动签到"), "the duplicate sign-in button is gone")
-    assert.ok(page.includes("高级"), "the page points sign-in to the host's 高级 entry")
-    assert.ok(page.includes(`data-nonce="${srv.nonce}"`), "the page carries the boot nonce")
-    const state = await (await realFetch(base + "/api/state")).json()
-    assert.equal(state.message, "ok")
-  } finally { await srv.close() }
-})
-
-test("panel writes require the nonce and reject sign-in actions", async () => {
-  const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }) })
-  try {
-    const base = `http://127.0.0.1:${srv.port}`
-    const noNonce = await realFetch(base + "/api/run", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "likes" }) })
-    assert.equal(noNonce.status, 403)
-    const checkin = await realFetch(base + "/api/run", { method: "POST", headers: { "content-type": "application/json", "x-panel-nonce": srv.nonce }, body: JSON.stringify({ action: "checkin" }) })
-    assert.equal(checkin.status, 400)
-    const bad = await realFetch(base + "/api/run", { method: "POST", headers: { "content-type": "application/json", "x-panel-nonce": srv.nonce }, body: JSON.stringify({ action: "nope" }) })
-    assert.equal(bad.status, 400)
-  } finally { await srv.close() }
-})
-
-// The host iframe keeps its sandbox flags after navigating to the loopback page:
-// fetch is cross-origin with Origin:"null" and the custom nonce header triggers a
-// preflight. Missing CORS/preflight turned every click into "Failed to fetch".
-test("panel CORS: opaque iframe preflight and read pass, foreign origin and Host are refused", async () => {
-  const srv = await __test.startPanelServer({ port: 0, version: "0.4.2-cors", run: async () => ({ outcome: "claimed", message: "ok" }), state: () => ({ at: "2026-01-01T00:00:00Z", outcome: "claimed", message: "ok" }) })
-  try {
-    const base = `http://127.0.0.1:${srv.port}`
-    const pre = await realFetch(base + "/api/run", { method: "OPTIONS", headers: { origin: "null", "access-control-request-method": "POST", "access-control-request-headers": "content-type,x-panel-nonce" } })
-    assert.equal(pre.status, 204, "preflight must answer before the nonce gate")
-    assert.equal(pre.headers.get("access-control-allow-origin"), "null", "opaque origin is echoed, never dropped")
-    assert.match(pre.headers.get("access-control-allow-headers") || "", /x-panel-nonce/)
-    assert.match(pre.headers.get("access-control-allow-methods") || "", /POST/)
-    assert.equal(pre.headers.get("access-control-allow-origin"), "null")
-
-    const opaque = await realFetch(base + "/api/state", { headers: { origin: "null" } })
-    assert.equal(opaque.status, 200)
-    assert.equal(opaque.headers.get("access-control-allow-origin"), "null")
-    assert.match(opaque.headers.get("vary") || "", /Origin/i)
-    assert.equal((await opaque.json()).message, "ok")
-
-    const sameOrigin = await realFetch(base + "/api/state")
-    assert.equal(sameOrigin.status, 200, "top-document GET carries no Origin and must pass")
-    assert.equal(sameOrigin.headers.get("access-control-allow-origin"), "null", "undefined Origin is never written as a header value")
-
-    const write = await realFetch(base + "/api/run", { method: "POST", headers: { origin: "null", "content-type": "application/json", "x-panel-nonce": srv.nonce }, body: JSON.stringify({ action: "likes" }) })
-    assert.equal(write.status, 200)
-    assert.equal(write.headers.get("access-control-allow-origin"), "null")
-    assert.equal((await write.json()).message, "ok")
-
-    const evil = await realFetch(base + "/api/state", { headers: { origin: "http://evil.example" } })
-    assert.equal(evil.status, 403, "named external origins are still refused")
-
-    const health = await (await realFetch(base + "/health")).json()
-    assert.equal(health.service, __test.PANEL_SERVICE)
-    assert.equal(health.version, "0.4.2-cors")
-
-    // fetch() cannot set Host; use node:http to prove the DNS-rebinding gate.
-    const { request } = await import("node:http")
-    const raw = await new Promise((resolve, reject) => {
-      const req = request({ host: "127.0.0.1", port: srv.port, path: "/api/state", method: "GET", headers: { host: `evil.example:${srv.port}` } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)) })
-      req.on("error", reject); req.end()
-    })
-    assert.equal(raw, 403, "a non-loopback Host header is refused")
-  } finally { await srv.close() }
-})
-
-test("panel page reports its real compact height and offers reload after a host reload", async () => {
-  const srv = await __test.startPanelServer({ port: 0, run: async () => ({ outcome: "claimed", message: "ok" }), state: () => ({}), version: "0.4.2" })
-  try {
-    const page = await (await realFetch(`http://127.0.0.1:${srv.port}/`)).text()
-    assert.ok(page.includes('method: "size"'), "service page negotiates the iframe height with the host")
-    assert.ok(page.includes("Math.max(200, Math.min(620"), "reported height is clamped to the host's service range")
-    assert.ok(page.includes("lastSize"), "same-value height reports are deduped")
-    assert.ok(page.includes("ResizeObserver"), "height follows content changes")
-    assert.ok(page.includes("重新载入") && page.includes("location.reload()"), "stale page after a host reload has a recovery button")
-    assert.ok(!page.includes("post(620)") && !page.includes("height:620"), "nothing parks the iframe at 620px")
-    const shell = readFileSync(new URL("../ui/panel.js", import.meta.url), "utf8")
-    assert.ok(!shell.includes("post(620)"), "the entry shell no longer asks the host for a 620px frame")
-    assert.ok(shell.includes("post(160)"), "pre-navigation size is compact")
-  } finally { await srv.close() }
-})
-
-test("panel answers on the IPv6 loopback too (localhost may resolve ::1 first)", async (t) => {
-  const srv = await __test.startPanelServer({ port: 0, version: "0.4.2-v6", run: async () => ({ outcome: "claimed", message: "ok" }) })
-  try {
-    let res
-    try { res = await realFetch(`http://[::1]:${srv.port}/health`) } catch { t.skip("IPv6 loopback unavailable on this host"); return }
-    assert.equal(res.status, 200)
-    assert.equal((await res.json()).version, "0.4.2-v6")
-  } finally { await srv.close() }
-})
-
-test("a matching follower takes the panel port over after the owner closes (no on-but-dead vacuum)", async () => {
-  const version = "0.4.2-follower"
-  const first = await __test.startPanelServer({ port: 0, version, followerIntervalMs: 60, run: async () => ({ outcome: "claimed", message: "one" }), state: () => ({ message: "one" }) })
-  let second
-  try {
-    second = await __test.startPanelServer({ port: first.port, version, followerIntervalMs: 60, run: async () => ({ outcome: "claimed", message: "two" }), state: () => ({ message: "two" }) })
-    assert.equal(second.reused, true, "matching service on the port -> follower")
-    assert.equal(second.owned, false, "a matching health response never grants ownership")
-    assert.equal((await (await realFetch(`http://127.0.0.1:${first.port}/api/state`)).json()).message, "one")
-    await first.close()
-    let owned = false
-    for (let i = 0; i < 60 && !owned; i++) { await new Promise((r) => setTimeout(r, 50)); owned = second.owned }
-    assert.equal(owned, true, "follower binds once the old owner releases the port")
-    const after = await (await realFetch(`http://127.0.0.1:${first.port}/api/state`)).json()
-    assert.equal(after.message, "two")
-  } finally { await second?.close?.(); await first.close().catch(() => {}) }
-})
-
-test("a foreign service on the panel port is not treated as a matching owner", async () => {
-  const { createServer } = await import("node:http")
-  const foreign = createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ service: "something-else", version: "9.9.9" })) })
-  await new Promise((resolve) => foreign.listen(0, "127.0.0.1", resolve))
-  try {
-    await assert.rejects(() => __test.startPanelServer({ port: foreign.address().port, version: "0.4.2", run: async () => ({}) }), /占用/)
-  } finally { await new Promise((resolve) => foreign.close(resolve)) }
-})
-
-test("the panel like button sweeps the site's remaining quota in one click", async () => {
-  const site = triggerSite()
-  const orig = globalThis.fetch
-  globalThis.fetch = site.fetchImpl
-  const restoreAuth = triggerAuthFile("panel-likes")
-  await pluginFactory({ magpie: { option: (_p, k) => (k === "auto_likes" ? 1 : k === "like_models" ? site.targets.join(",") : null) } })
-  const srv = await __test.startPanelServer({ port: 0, run: __test.panelRun, state: __test.panelState })
-  try {
-    const res = await panelPost(srv, "likes")
-    const j = await res.json()
-    assert.equal(res.status, 200)
-    assert.equal(site.count(), 3, `one click sweeps the remaining quota: ${site.count()} (${j.message})`)
-    assert.ok(j.message)
-    const note = JSON.parse(readFileSync(__test.likeButtonFile(), "utf8"))
-    assert.ok(note.at && note.message, "the click leaves an inspectable result note")
-  } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
-})
-
-test("the panel checkin action is refused: the host 高级 entry owns sign-in", async () => {
-  const site = triggerSite()
-  const orig = globalThis.fetch
-  globalThis.fetch = site.fetchImpl
-  const restoreAuth = triggerAuthFile("panel-refused-checkin")
-  await pluginFactory({ magpie: { option: () => null } })
-  const srv = await __test.startPanelServer({ port: 0, run: __test.panelRun, state: __test.panelState })
-  try {
-    const res = await panelPost(srv, "checkin")
-    assert.equal(res.status, 400)
-    assert.equal(site.count(), 0, "no likes spent on a rejected action")
-  } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
-})
-
-test("the panel refuses a second concurrent run", async () => {
-  const site = triggerSite()
-  const inner = site.fetchImpl
-  const orig = globalThis.fetch
-  globalThis.fetch = async (url, init) => {
-    if (url.includes("/stars") && init.method === "PUT") await new Promise((r) => setTimeout(r, 200))
-    return inner(url, init)
-  }
-  const restoreAuth = triggerAuthFile("panel-busy")
-  await pluginFactory({ magpie: { option: (_p, k) => (k === "like_models" ? site.targets.join(",") : null) } })
-  const srv = await __test.startPanelServer({ port: 0, run: __test.panelRun, state: __test.panelState })
-  try {
-    const first = panelPost(srv, "likes")
-    await new Promise((r) => setTimeout(r, 80))
-    const second = await panelPost(srv, "likes")
-    assert.equal(second.status, 409)
-    await first
-    assert.equal(site.count(), 3)
-  } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
-})
-
-test("the loopback panel binds only when the host passes a state directory", async () => {
-  // The GUI host may already hold 3510: the plugin tolerates a busy port (the
-  // running host serves it) and must not fail, so assert the plugin binds when
-  // free OR surfaces the host's panel on that port.
-  const probe = await realFetch("http://127.0.0.1:3510/").catch(() => null)
-  if (!probe || !probe.ok) {
-    await pluginFactory({ directory: STATE_TMP, magpie: { option: () => null } })
-    const p = __test.panel()
-    assert.ok(p && p.port > 0, "a free port binds to a loopback panel")
-    await p.close()
-  }
-  await pluginFactory({ magpie: { option: () => null } })
-  assert.equal(__test.panel(), null, "unit-test instances bind no port")
-})
+// Panel-slot service tests moved to test/panel.test.mjs (0.4.4 split).
 
 // ── v0.3.7 regression: dedupe survives rotation, tool spellings, full auth record ──
 const { readStoredAuth } = __test
@@ -1464,9 +1252,9 @@ test("like targets are drawn from the full catalog, not the 18-model chat set", 
 test("a dot-dot model id is rejected and real ids are path-encoded", async () => {
   assert.equal(T8.validModelId("Qwen/.."), false)
   assert.equal(T8.validModelId("a/b"), true)
-  assert.equal(T8.validModelId("Qwen/Qwen3.5-35B-A3B"), true)
+  assert.equal(T8.validModelId("Qwen/Qwen3.8-Flash-Next"), true)
   assert.equal(new URL("https://modelscope.cn/api/v1/models/Qwen/../stars").pathname.includes("/models/stars"), true)
-  assert.equal(T8.modelPath("Qwen/Qwen3.5-35B-A3B"), "Qwen/Qwen3.5-35B-A3B")
+  assert.equal(T8.modelPath("Qwen/Qwen3.8-Flash-Next"), "Qwen/Qwen3.8-Flash-Next")
 })
 
 test("ledger pagination dedupes a row repeated across a page boundary", async () => {
@@ -1519,6 +1307,7 @@ test("cancellation during like pacing spends no extra call and is not a skipped 
   const orig = globalThis.fetch
   const ctrl = new AbortController()
   let puts = 0
+  __test.setLikePacing(1200) // this test aborts inside the real pacing window
   globalThis.fetch = async (url, init = {}) => {
     if (init.method === "PUT" && url.includes("/stars")) { puts++; return r8json({ success: true }) }
     if (url.includes("/earn/rules")) return r8json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 5, today_used: 0, amount: 2 }] })
@@ -1530,7 +1319,7 @@ test("cancellation during like pacing spends no extra call and is not a skipped 
     assert.ok(/已被取消/.test(r.message), r.message)
     assert.ok(!/跳过 1 个不可用模型/.test(r.message), r.message)
     assert.ok(puts <= 1, `cancelled run made ${puts} PUTs`)
-  } finally { globalThis.fetch = orig }
+  } finally { globalThis.fetch = orig; __test.setLikePacing(5) }
 })
 
 test("a stored key with trailing whitespace is still a usable credential", () => {
@@ -1639,7 +1428,7 @@ test("a reset during an in-flight catalog fetch cannot poison the fresh cache", 
   let release
   const gate = new Promise((r) => { release = r })
   let served = 0
-  globalThis.fetch = async () => { served++; await gate; return r8json({ data: [{ id: "ZhipuAI/GLM-4.7-Flash" }] }) }
+  globalThis.fetch = async () => { served++; await gate; return r8json({ data: [{ id: "XingChen-AGI/Xing4.0-29B-A4B" }] }) }
   try {
     T8.resetCatalogCache()
     const stale = T8.cachedCatalog().catch(() => null)
@@ -1652,7 +1441,7 @@ test("a reset during an in-flight catalog fetch cannot poison the fresh cache", 
     release()
     await stale
     const after = await T8.cachedCatalog()
-    assert.ok(!after["ZhipuAI/GLM-4.7-Flash"], "the pre-reset response must not become the cache")
+    assert.ok(!after["XingChen-AGI/Xing4.0-29B-A4B"], "the pre-reset response must not become the cache")
     assert.equal(served, 1)
   } finally { globalThis.fetch = orig; T8.resetCatalogCache() }
 })
@@ -2334,7 +2123,7 @@ test("catalog requests send a bare Origin, not a path", async () => {
   let seen = null
   const fetchImpl = async (url, init = {}) => {
     seen = { url, origin: init.headers?.Origin, referer: init.headers?.Referer }
-    return r8json({ data: [{ id: "Qwen/Qwen3.5-35B-A3B" }] })
+    return r8json({ data: [{ id: "Qwen/Qwen3.8-Flash-Next" }] })
   }
   try {
     await R10.cachedCatalog(fetchImpl)
@@ -2345,10 +2134,10 @@ test("catalog requests send a bare Origin, not a path", async () => {
 
 test("a padded catalog id is normalized, not rejected as an outage", async () => {
   R10.resetCatalogCache()
-  const fetchImpl = async () => r8json({ data: [{ id: "  Qwen/Qwen3.5-35B-A3B  " }] })
+  const fetchImpl = async () => r8json({ data: [{ id: "  Qwen/Qwen3.8-Flash-Next  " }] })
   try {
     const cat = await R10.cachedCatalog(fetchImpl)
-    assert.ok(cat["Qwen/Qwen3.5-35B-A3B"], "the validity gate must use the same trimmed id catalogFrom accepts")
+    assert.ok(cat["Qwen/Qwen3.8-Flash-Next"], "the validity gate must use the same trimmed id catalogFrom accepts")
   } finally { R10.resetCatalogCache() }
 })
 
@@ -3381,14 +3170,159 @@ test("usage does not stamp an error on a refresh the host abandoned", async () =
   } finally { globalThis.fetch = orig }
 })
 
+// Real loopback HTTP for the tests below (globalThis.fetch is mocked by some tests).
+const realFetch = globalThis.fetch.bind(globalThis)
+
+// ── v0.4.4 regressions: panel lock/record, timeouts, pool sizing, auth store ──
+test("errorResponse carries the sign-in contract fields", async () => {
+  const r = __test.errorResponse("请先登录")
+  assert.equal(r.status, 401)
+  assert.equal(r.headers.get("x-magpie-sign-in"), "expired")
+  const b = await r.json()
+  assert.equal(b.error.code, "sign_in_required")
+  assert.equal(b.error.type, "authentication_error")
+})
+
+test("mergeSignals detaches listeners from earlier signals when a later one is already aborted", () => {
+  const mk = (aborted) => {
+    const listeners = new Set()
+    return { aborted, addEventListener: (_t, f) => listeners.add(f), removeEventListener: (_t, f) => listeners.delete(f), get size() { return listeners.size } }
+  }
+  const first = mk(false)
+  const second = mk(true)
+  const merged = __test.mergeSignals([first, second])
+  assert.equal(merged.aborted, true)
+  assert.equal(first.size, 0, "the listener attached before the abort must be removed")
+})
+
+test("requestJson body read times out when the stream stalls after headers", async () => {
+  __test.setRequestTimeout(90)
+  const stalled = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{\"ok\":")) } })
+  const fetchImpl = async () => new Response(stalled, { status: 200, headers: { "content-type": "application/json" } })
+  const started = Date.now()
+  try {
+    await assert.rejects(() => __test.requestJson(SITE, cookieJarFrom("ms-" + "stall-token"), "/x", { fetchImpl }), /站点响应超时/)
+    assert.ok(Date.now() - started < 2000, `timed out promptly (${Date.now() - started}ms)`)
+  } finally { __test.resetRequestTimeout() }
+})
+
+test("idleWatchBody total budget cuts a byte-drip body even while the idle timer keeps resetting", async () => {
+  let fired = false
+  const enc = new TextEncoder()
+  let timer
+  const drip = new ReadableStream({
+    start(c) { timer = setInterval(() => { try { c.enqueue(enc.encode("x")) } catch { clearInterval(timer) } }, 10) },
+    cancel() { clearInterval(timer) },
+  })
+  const watched = __test.idleWatchBody(drip, 5000, () => { fired = true }, () => true, 70)
+  const started = Date.now()
+  await assert.rejects(() => drain(watched))
+  clearInterval(timer)
+  assert.equal(fired, true)
+  assert.ok(Date.now() - started < 1000, `total budget fired promptly (${Date.now() - started}ms)`)
+})
+
+test("likePoolIds stops paging once the task's target is covered", async () => {
+  __test.resetLikePool()
+  let pages = 0
+  const fetchImpl = async (_url, init) => {
+    pages++
+    const n = JSON.parse(init.body).PageNumber
+    const rows = Array.from({ length: 20 }, (_, i) => ({ Path: "org", Name: `M${n}x${i}` }))
+    return json({ Success: true, Data: { Model: { Models: rows } } })
+  }
+  try {
+    const ids = await __test.likePoolIds(fetchImpl, 25)
+    assert.equal(pages, 2, `25 targets need 2 pages, not 20 (got ${pages})`)
+    assert.equal(ids.length, 25)
+  } finally { __test.resetLikePool() }
+})
+
+test("likePoolIds shrinks an oversized page instead of abandoning the full catalog", async () => {
+  __test.resetLikePool()
+  const sizes = []
+  const fetchImpl = async (_url, init) => {
+    const size = JSON.parse(init.body).PageSize
+    sizes.push(size)
+    if (size === 20) return new Response("x", { status: 200, headers: { "content-length": "999999" } })
+    const rows = Array.from({ length: size }, (_, i) => ({ Path: "org", Name: `S${size}-${i}` }))
+    return json({ Success: true, Data: { Model: { Models: rows } } })
+  }
+  try {
+    const ids = await __test.likePoolIds(fetchImpl, 10)
+    assert.deepEqual(sizes.slice(0, 2), [20, 10])
+    assert.equal(ids.length, 10)
+    const before = sizes.length
+    await __test.likePoolIds(fetchImpl, 10)
+    assert.ok(sizes.length > before, "a degraded pool must not be cached as a complete success")
+  } finally { __test.resetLikePool() }
+})
+
+test("readStoredAuth only reads this provider's own records", () => {
+  writeFileSync(AUTH_TMP, JSON.stringify({
+    "other-provider": { type: "api", key: "ms-" + "foreign-key-1" },
+    "msmoli-plus#second": { type: "api", key: "ms-" + "second-account-1", label: "second" },
+  }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = AUTH_TMP
+  try {
+    const rec = readStoredAuth()
+    assert.equal(rec?.key, "ms-" + "second-account-1", "an additional msmoli-plus account is accepted")
+    writeFileSync(AUTH_TMP, JSON.stringify({ "other-provider": { type: "api", key: "ms-" + "foreign-key-1" } }), "utf8")
+    assert.equal(readStoredAuth(), null, "another provider's ms- record is never borrowed")
+  } finally { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
+})
+
+test("panelRun serializes with the host checkin on the same rotating account", async () => {
+  const KEY = "ms-" + "panel-lock-token"
+  const authFile = nodePath.join(STATE_TMP, "panel-lock-auth.json")
+  writeFileSync(authFile, JSON.stringify({ "msmoli-plus": { type: "api", key: KEY } }), "utf8")
+  const prevAuth = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = authFile
+  const orig = globalThis.fetch
+  let active = 0, maxActive = 0
+  globalThis.fetch = async (url, init = {}) => {
+    active++; maxActive = Math.max(maxActive, active)
+    try {
+      await sleep(15)
+      const u = String(url)
+      if (u.endsWith("/login/info")) return json({ success: true, data: { Name: "lockcheck" } })
+      if (u.endsWith("/earn/rules")) return json({ success: true, data: [{ rule_key: "interaction_like", today_remain: 0, today_used: 0, amount: 2 }] })
+      if (u.includes("/balance")) return json({ success: true, data: { available_balance: 9 } })
+      if (u.includes("/transactions")) return json({ success: true, data: { records: [], total: 0, page_size: 50 } })
+      return json({ success: true, data: {} })
+    } finally { active-- }
+  }
+  try {
+    const plugin = await pluginFactory({ magpie: { option: () => 0 } })
+    const getAuth = async () => ({ type: "api", key: KEY })
+    const [c, p] = await Promise.all([plugin.auth.checkin(getAuth), __test.panelRun(null)])
+    assert.equal(c.outcome, "claimed")
+    assert.equal(p.outcome, "claimed")
+    assert.equal(maxActive, 1, `site work for one account must not overlap (max ${maxActive})`)
+  } finally { globalThis.fetch = orig; if (prevAuth === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prevAuth }
+})
+
+test("a follower follows a predecessor of a different version by service marker", async () => {
+  const first = await __test.startPanelServer({ port: 0, version: "0.4.2-old", followerIntervalMs: 60, run: async () => ({ outcome: "claimed", message: "old" }), state: () => ({ message: "old" }) })
+  let second
+  try {
+    second = await __test.startPanelServer({ port: first.port, version: "0.4.4-new", followerIntervalMs: 60, run: async () => ({ outcome: "claimed", message: "new" }), state: () => ({ message: "new" }) })
+    assert.equal(second.reused, true, "same service marker -> follow, not 'port occupied'")
+    assert.equal(second.owned, false)
+    await first.close()
+    let owned = false
+    for (let i = 0; i < 60 && !owned; i++) { await sleep(50); owned = second.owned }
+    assert.equal(owned, true)
+    const h = await (await realFetch(`http://127.0.0.1:${first.port}/health`)).json()
+    assert.equal(h.version, "0.4.4-new")
+  } finally { await second?.close?.(); await first.close().catch(() => {}) }
+})
+
 test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)
 })
-
-
-
-
 
 
 

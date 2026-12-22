@@ -5,14 +5,17 @@
 // into plugin code, so the work happens here, same-origin from the page's view.
 //
 // Browser reality (skill panel-service.md AQ1-AQ8 / AR2 / AR6):
-//  - the host iframe keeps its sandbox flags after navigation -> its fetch has
-//    Origin:"null" (opaque), a real top-document GET sends NO Origin at all;
-//    both must pass the gate, and CORS must echo "null" when Origin is missing;
+//  - the host iframe keeps its sandbox flags after navigation, so the service
+//    page itself runs with an opaque origin: its fetches carry Origin:"null"
+//    and need ACAO:"null". That is also true of ANY other site's sandboxed
+//    iframe, so Origin:"null" alone proves nothing: every /api/* read and write
+//    must ALSO carry the per-boot x-panel-nonce (which other sites cannot read);
 //  - x-panel-nonce is a custom header -> OPTIONS preflight must be answered
 //    BEFORE the nonce gate, otherwise every click dies as "Failed to fetch";
 //  - localhost can resolve to ::1 first -> bind both loopback families;
-//  - a host reload can leave the port held by the old instance -> a matching
-//    follower retries the bind instead of failing the panel (version + marker);
+//  - a host reload can leave the port held by the old instance -> a follower
+//    retries the bind instead of failing the panel (same service marker; the
+//    version is diagnostics, not a handoff criterion);
 //  - the iframe height is negotiated by postMessage size; report the real body
 //    height once mounted (rAF, same-value dedupe), never leave the host at 620.
 // Bound to loopback only; writes require the per-boot nonce the page carries.
@@ -23,12 +26,14 @@ export const PANEL_PORT = 3510
 export const PANEL_SERVICE = "magpie-modelscope-panel"
 const RUN_TIMEOUT_MS = 90_000
 const MAX_BODY = 4 * 1024
-const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+// script-src is a per-response nonce, not 'unsafe-inline': the page's only script
+// is the inline block below, so nothing else can ever be injected into it.
+const cspFor = (scriptNonce) => "default-src 'none'; script-src 'nonce-" + scriptNonce + "'; style-src 'unsafe-inline'; " +
   "connect-src http://127.0.0.1:* http://localhost:* http://[::1]:*; " +
   "frame-ancestors wails: http://wails.localhost http://127.0.0.1:* http://localhost:* http://[::1]:*; " +
   "base-uri 'none'; form-action 'none'"
 
-const page = (nonce, version) => `<!doctype html>
+const page = (nonce, version, scriptNonce) => `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><title>ModelScope 立即喜欢</title>
 <style>
@@ -47,17 +52,17 @@ button:disabled{opacity:.45;cursor:default}
 .meta{margin:6px 0 0;color:var(--muted);font-size:11px}
 </style></head>
 <body data-nonce="${nonce}" data-version="${version}">
-<h1>ModelScope 魔粒 · 立即喜欢</h1>
-<p class="sub">点击即给公开模型点喜欢（站点当日剩余次数封顶，最多 10 次）。每日签到请用设置对话框「高级」里的宿主「立即签到」，本面板不重复提供。</p>
+<h1>ModelScope 魔粒 · 立即签到 + 喜欢</h1>
+<p class="sub">点击即领取当日登录奖励，并给公开模型点喜欢（站点当日剩余次数封顶，最多 10 次）。任务会先调用站点登录接口（它同时是喜欢的 CSRF 前置），所以一次点击 = 签到 + 喜欢；宿主「高级」里的「立即签到」仍可单独使用。</p>
 <div class="bar">
-<button id="run-likes" type="button">立即喜欢10次</button>
+<button id="run-likes" type="button">立即签到 + 喜欢10次</button>
 <button id="refresh" type="button" class="ghost">刷新状态</button>
 <button id="reload" type="button" class="ghost" title="宿主热重载后旧页面失效时点这里">重新载入</button>
 </div>
 <p id="status" role="status" aria-live="polite"></p>
 <div id="result"></div>
 <p class="meta" id="meta"></p>
-<script>
+<script nonce="${scriptNonce}">
 (() => {
   var nonce = document.body.dataset.nonce
   var version = document.body.dataset.version
@@ -89,7 +94,7 @@ button:disabled{opacity:.45;cursor:default}
   }
   var refresh = async function(){
     try {
-      var res = await fetch("/api/state", { cache: "no-store" })
+      var res = await fetch("/api/state", { cache: "no-store", headers: { "x-panel-nonce": nonce } })
       if (!res.ok) throw new Error("HTTP " + res.status)
       show(await res.json())
     } catch (error) {
@@ -99,7 +104,7 @@ button:disabled{opacity:.45;cursor:default}
   }
   var run = async function(action){
     setBusy(true)
-    $("status").textContent = "正在喜欢（按站点剩余次数逐次执行）…"
+    $("status").textContent = "正在签到并喜欢（按站点剩余次数逐次执行）…"
     fit()
     try {
       var res = await fetch("/api/run", { method: "POST", headers: { "content-type": "application/json", "x-panel-nonce": nonce }, body: JSON.stringify({ action: action }) })
@@ -134,6 +139,7 @@ export async function startPanelServer({ port = PANEL_PORT, run, state, version 
   let closed = false
   let owned = false
   let watcher, inflight, closing
+  const startedAt = new Date().toISOString()
   const sockets = new Set()
   const active = new Set()
   const waitingBody = new Set()
@@ -176,17 +182,20 @@ export async function startPanelServer({ port = PANEL_PORT, run, state, version 
     try { path = new URL(req.url, `http://127.0.0.1:${portNow}`).pathname } catch { return reply(res, 400, { outcome: "failed", message: "请求路径不合法" }) }
 
     if (req.method === "GET" && path === "/health") {
-      return reply(res, 200, { service: PANEL_SERVICE, version })
+      return reply(res, 200, { service: PANEL_SERVICE, version, startedAt, pid: process.pid })
     }
     if (req.method === "GET" && (path === "/" || path === "/index.html")) {
-      res.writeHead(200, { ...baseHeaders, "content-type": "text/html; charset=utf-8", "content-security-policy": CSP })
-      return res.end(page(nonce, String(version).replace(/[^0-9A-Za-z.\-]/g, "")))
+      const scriptNonce = randomBytes(16).toString("base64")
+      res.writeHead(200, { ...baseHeaders, "content-type": "text/html; charset=utf-8", "content-security-policy": cspFor(scriptNonce) })
+      return res.end(page(nonce, String(version).replace(/[^0-9A-Za-z.\-]/g, ""), scriptNonce))
     }
     if (!path.startsWith("/api/")) return reply(res, 404, { outcome: "failed", message: "无此路径" })
 
     // A top-document same-origin GET sends NO Origin; a sandboxed iframe fetch
-    // sends the STRING "null"; an explicit loopback origin is also legitimate.
-    // The write gate is the page's nonce + loopback Host, never Origin alone.
+    // (including the host's own iframe after navigation) sends the STRING "null";
+    // an explicit loopback origin is also legitimate. Origin alone cannot tell
+    // the host's opaque page from any other site's opaque iframe, so it is only
+    // the CORS gate — the write nonce AND the state nonce do the real gating.
     const origin = req.headers.origin
     const loopback = new Set(["null", `http://127.0.0.1:${portNow}`, `http://localhost:${portNow}`, `http://[::1]:${portNow}`])
     if (origin !== undefined && !loopback.has(origin)) return reply(res, 403, { outcome: "failed", message: "页面来源不匹配" })
@@ -197,6 +206,10 @@ export async function startPanelServer({ port = PANEL_PORT, run, state, version 
     }
 
     if (req.method === "GET" && path === "/api/state") {
+      // The last-run text is account-specific: require the same per-boot nonce
+      // as writes, so a sandboxed iframe on some other site (Origin:"null" too)
+      // gets 403 instead of reading it. The service page sends the header.
+      if (req.headers["x-panel-nonce"] !== nonce) return reply(res, 403, { outcome: "failed", message: "面板校验失败，请点「重新载入」后重试" }, cors)
       let value = {}
       try { value = typeof state === "function" ? state() : {} } catch { value = {} }
       return reply(res, 200, value && typeof value === "object" ? value : {}, cors)
@@ -260,7 +273,12 @@ export async function startPanelServer({ port = PANEL_PORT, run, state, version 
     }
   }
   const probe = () => fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) }).then((r) => r.json()).catch(() => null)
-  const matches = (h) => h?.service === PANEL_SERVICE && h?.version === version
+  // Any instance of OUR service on the port is a predecessor (an older or newer
+  // build whose worker is still shutting down): follow it and bind once it lets
+  // go. Only a foreign service is a hard failure. Version is diagnostics, not
+  // the handoff criterion — requiring an exact version match turned a normal
+  // upgrade into "port occupied by another version" and killed the new panel.
+  const sameService = (h) => h?.service === PANEL_SERVICE
   // Only a successful bind grants ownership; a matching health response does not.
   const watch = () => {
     if (closed || owned) return
@@ -271,7 +289,7 @@ export async function startPanelServer({ port = PANEL_PORT, run, state, version 
         catch (error) {
           if (error.code !== "EADDRINUSE" || closed) return
           const current = await probe()
-          if (!closed && (current === null || matches(current))) watch()
+          if (!closed && (current === null || sameService(current))) watch()
         }
       })()
     }, Number.isFinite(followerIntervalMs) && followerIntervalMs > 0 ? Math.min(60_000, Math.max(50, followerIntervalMs)) : 1000)
@@ -283,7 +301,7 @@ export async function startPanelServer({ port = PANEL_PORT, run, state, version 
   catch (error) {
     if (error.code !== "EADDRINUSE") throw error
     const current = await probe()
-    if (!matches(current)) throw new Error(`面板端口 ${port} 已被其他服务或版本占用，请重新打开面板`)
+    if (!sameService(current)) throw new Error(`面板端口 ${port} 已被其他服务占用，请重新打开面板`)
     reused = true
     watch()
   }

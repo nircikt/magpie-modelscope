@@ -1,4 +1,4 @@
-// ModelScope Magicube companion for magpie — v0.4.1
+// ModelScope Magicube companion for magpie.
 // Model calls (official OpenAI-compatible API), usage card, daily sign-in and
 // like tasks. All write actions are the account-holder's own: the plugin only
 // performs what a logged-in user does on the site (daily login, starring
@@ -12,7 +12,9 @@ import path from "node:path"
 import { startPanelServer, PANEL_PORT, PANEL_SERVICE } from "./src/panel-server.mjs"
 
 const PROVIDER_ID = "msmoli-plus"
-const VERSION = "0.4.2"
+// Single source of truth: package.json. UA, /health, the panel footer and the
+// follower handshake all read this; scripts/check.mjs asserts they agree.
+const VERSION = String(JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version)
 const PROVIDER_NAME = "ModelScope 魔粒"
 const API_BASE = "https://api-inference.model\u0073cope.cn/v1"
 const API_ORIGIN = new URL(API_BASE).origin
@@ -20,16 +22,26 @@ const SITES = ["https://model\u0073cope.cn", "https://model\u0073cope.ai"]
 const UA = `modelscope/${VERSION} (+https://model\u0073cope.cn)`
 const MAX_BODY = 256 * 1024
 const REQUEST_TIMEOUT_MS = 10_000
-const DEFAULT_MODEL = "Qwen/Qwen3.5-35B-A3B"
+// Test seam: the default stays 10s in production; unit tests may shorten it to
+// prove the body-read deadline without sleeping ten seconds.
+let requestTimeoutMs = REQUEST_TIMEOUT_MS
+// Measured live 2026-12-23 (standard tier, 262144 context). The previous default
+// (Qwen3.5-35B-A3B) had been retired upstream and answered 400 for every call.
+const DEFAULT_MODEL = "Qwen/Qwen3.8-27B"
 const PAGE_SIZE = 50
 const MAX_PAGES = 8
 const MAX_LIKE_ATTEMPTS = 24
 const LIKE_PACING_MS = 1_200
+// Test seam for the like pacing delay (default 1.2s between site writes).
+let likePacingMs = LIKE_PACING_MS
 // One press of the card button sweeps the whole day's like quota (the site caps
 // interaction_like at 10/day); the site's own today_remain still bounds it.
 const CARD_LIKE_TARGET = 10
 const TTFB_MS = 50_000 // < host ctx.abort 55s so the clean 504 fires first
 const SSE_IDLE_MS = 45_000
+// Non-streaming JSON bodies also get a hard total budget: a byte-drip upstream
+// must not hold the single concurrency slot forever just by resetting the idle timer.
+const NON_STREAM_TOTAL_MS = 60_000
 const AUTH_PATH = "/api/v1/users/login/info"
 const BALANCE_PATH = "/openapi/v1/magicubes/balance"
 const LEDGER_PATH = "/openapi/v1/magicubes/transactions"
@@ -46,30 +58,28 @@ const INVALID_AUTH_CODE = /InvalidAuthentication/i
 const DUPLICATE_CODE = "10010901002"
 const FELL_BACK = Symbol.for("magpie.fellBack")
 
-// Models measured usable for this account (2026-12-06, minimal chat call 200):
-// the /v1/models catalog lists far more ids than the account can actually
-// reach ("has no provider supported", no-permission 401/403, internal models).
-// The catalog is still fetched live, then intersected with this set; when the
-// catalog is unreachable the set itself is the fallback.
+// Models measured usable for this account by `node scripts/measure-models.mjs`
+// (last full sweep 2026-12-23, minimal chat call 200 — evidence committed in
+// test/fixtures/model-availability.json). The vendor's /v1/models catalog lists
+// far more ids than this account can actually reach ("has no provider
+// supported", no-permission 401/403, retired ids); the catalog is still fetched
+// live and intersected with this set, and this set is the outage fallback.
+// Re-run the script when models stop working or new ones appear — do not edit
+// this list by hand without a fresh measurement.
 const LIVE_MODELS = [
-  "deepseek-ai/DeepSeek-V4-Pro-0813",
   "deepseek-ai/DeepSeek-V4.1-Flash-1017",
   "MiniMax/MiniMax-M1-80k",
   "mistralai/Mistral-Large-Instruct-2407",
   "opencompass/CompassJudger-1-32B-Instruct",
-  "Qwen/Qwen3.5-122B-A10B",
-  "Qwen/Qwen3.5-27B",
-  "Qwen/Qwen3.5-35B-A3B",
-  "Qwen/Qwen3.5-397B-A17B",
   "Qwen/Qwen3.8-27B",
   "Qwen/Qwen3.8-Flash-Next",
   "Qwen/Qwen4-35B-A3B",
   "Shanghai_AI_Laboratory/Intern-S2-Preview",
   "XGenerationLab/XiYanSQL-QwenCoder-32B-2412",
   "XGenerationLab/XiYanSQL-QwenCoder-32B-2504",
+  "XingChen-AGI/Xing4.0-29B-A4B",
+  "XingChen-AGI/Xing4.0-29B-Intent",
   "XingChen-AGI/Xing4.1-Preview",
-  "ZhipuAI/GLM-5.2",
-  "ZhipuAI/GLM-4.7-Flash", // 429 during the probe = rate-limited, not unavailable
 ]
 const LIVE_MODEL_SET = new Set(LIVE_MODELS)
 if (!LIVE_MODEL_SET.has(DEFAULT_MODEL)) { LIVE_MODELS.push(DEFAULT_MODEL); LIVE_MODEL_SET.add(DEFAULT_MODEL) }
@@ -78,39 +88,33 @@ if (!LIVE_MODEL_SET.has(DEFAULT_MODEL)) { LIVE_MODELS.push(DEFAULT_MODEL); LIVE_
 // declaring reasoning:false on these hid the thinking capability from the host.
 const REASONING_MODELS = new Set([
   "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-  "Qwen/Qwen3.5-35B-A3B",
   "Qwen/Qwen3.8-27B",
   "Qwen/Qwen3.8-Flash-Next",
   "Qwen/Qwen4-35B-A3B",
 ])
 
-// Context windows measured 2026-12-11 from each model's authoritative config.json
+// Context windows measured 2026-12-23 from each model's authoritative config.json
 // (modelscope.cn/api/v1/models/<id>/repo?FilePath=config.json → max_position_embeddings,
 // or text_config.max_position_embeddings for multimodal). MiniMax-M1-80k is capped to
 // the 80k window its served id encodes (config advertises the 10M architectural max).
 // Models absent here keep limit.context 0 (unknown) rather than a guessed number.
 const CONTEXT_MAP = {
-  "deepseek-ai/DeepSeek-V4-Pro-0813": 1048576,
   "deepseek-ai/DeepSeek-V4.1-Flash-1017": 1048576,
   "MiniMax/MiniMax-M1-80k": 80000,
   "mistralai/Mistral-Large-Instruct-2407": 131072,
   "opencompass/CompassJudger-1-32B-Instruct": 32768,
-  "Qwen/Qwen3.5-122B-A10B": 262144,
-  "Qwen/Qwen3.5-27B": 262144,
-  "Qwen/Qwen3.5-35B-A3B": 262144,
-  "Qwen/Qwen3.5-397B-A17B": 262144,
   "Qwen/Qwen3.8-27B": 262144,
   "Qwen/Qwen3.8-Flash-Next": 262144,
   "Qwen/Qwen4-35B-A3B": 1048576,
   "Shanghai_AI_Laboratory/Intern-S2-Preview": 262144,
   "XGenerationLab/XiYanSQL-QwenCoder-32B-2412": 32768,
   "XGenerationLab/XiYanSQL-QwenCoder-32B-2504": 32768,
+  "XingChen-AGI/Xing4.0-29B-A4B": 262144,
+  "XingChen-AGI/Xing4.0-29B-Intent": 262144,
   "XingChen-AGI/Xing4.1-Preview": 1048576,
-  "ZhipuAI/GLM-5.2": 1048576,
-  "ZhipuAI/GLM-4.7-Flash": 202752,
 }
 
-// Per-call 魔粒 cost, read 2026-12-12 from the vendor's own provider list:
+// Per-call 魔粒 cost, read 2026-12-23 from the vendor's own provider list:
 //   GET /api/v1/inference/list_model_providers?ModelId=<id>
 //     → Data.Providers[Name=="ModelScope"].{CostTier, EstimatedMagicGrainCost}
 // That is the number the model page renders as 「调用消耗 N魔粒/次」. The official
@@ -119,37 +123,33 @@ const CONTEXT_MAP = {
 // Used as `rate`: 1 魔粒 (主流) is the 1× baseline, so the raw cost IS the multiplier.
 // Ids absent here keep `rate` undeclared — never 0, which the host reads as free.
 const RATE_MAP = {
-  "deepseek-ai/DeepSeek-V4-Pro-0813": 2, // ultra
   "deepseek-ai/DeepSeek-V4.1-Flash-1017": 2, // ultra
   "MiniMax/MiniMax-M1-80k": 1, // standard
   "mistralai/Mistral-Large-Instruct-2407": 1, // standard
   "opencompass/CompassJudger-1-32B-Instruct": 1, // standard
-  "Qwen/Qwen3.5-122B-A10B": 1, // standard
-  "Qwen/Qwen3.5-27B": 1, // standard
-  "Qwen/Qwen3.5-35B-A3B": 1, // standard
-  "Qwen/Qwen3.5-397B-A17B": 2, // ultra
   "Qwen/Qwen3.8-27B": 1, // standard
-  "Qwen/Qwen3.8-Flash-Next": 1, // standard
+  "Qwen/Qwen3.8-Flash-Next": 2, // ultra (vendor list 2026-12-23; was standard on 2026-12-12)
   "Qwen/Qwen4-35B-A3B": 1, // standard
   "Shanghai_AI_Laboratory/Intern-S2-Preview": 1, // standard
   "XGenerationLab/XiYanSQL-QwenCoder-32B-2412": 1, // standard
   "XGenerationLab/XiYanSQL-QwenCoder-32B-2504": 1, // standard
+  "XingChen-AGI/Xing4.0-29B-A4B": 1, // standard
+  "XingChen-AGI/Xing4.0-29B-Intent": 1, // standard
   "XingChen-AGI/Xing4.1-Preview": 1, // standard
-  "ZhipuAI/GLM-5.2": 2, // ultra
-  "ZhipuAI/GLM-4.7-Flash": 1, // standard
 }
 
 // Default like targets: models confirmed live on ModelScope API-Inference
-// (measured 2026-12-06 via /v1/models). Unknown or delisted ids are skipped.
+// (measured 2026-12-23). Starring accepts any published model, but seeding with
+// live ones keeps the defaults useful; unknown or delisted ids are skipped.
 const DEFAULT_LIKE_MODELS = [
-  "Qwen/Qwen3.5-35B-A3B",
   "Qwen/Qwen3.8-27B",
+  "Qwen/Qwen3.8-Flash-Next",
   "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-  "ZhipuAI/GLM-5.2",
   "MiniMax/MiniMax-M1-80k",
-  "Qwen/Qwen3.5-122B-A10B",
   "Qwen/Qwen4-35B-A3B",
   "Shanghai_AI_Laboratory/Intern-S2-Preview",
+  "XingChen-AGI/Xing4.1-Preview",
+  "mistralai/Mistral-Large-Instruct-2407",
 ]
 
 const isRecord = (x) => x !== null && typeof x === "object" && !Array.isArray(x)
@@ -197,10 +197,11 @@ function withAccountLock(key, fn) {
 // A stream that stops sending real events must not hold the single concurrency
 // slot forever. Reset the idle timer only on chunks carrying a real `data:`
 // event; pure keepalive/comment frames do not count as progress.
-function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
+function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true, totalMs = 0) {
   const reader = body.getReader()
   const dec = new TextDecoder()
   let timer = null
+  let totalTimer = null
   let ctrl = null
   let dead = false
   // Carry only the CURRENT incomplete line (text after the last newline), capped
@@ -211,6 +212,7 @@ function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
   const fire = () => {
     if (dead) return
     dead = true
+    clearTimeout(timer); clearTimeout(totalTimer)
     try { onIdle() } catch {}
     // This runs from a timer callback, so a synchronous throw here would be an
     // uncaught exception that takes the plugin host down — the same failure
@@ -221,13 +223,19 @@ function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
   }
   const arm = () => { clearTimeout(timer); timer = setTimeout(fire, idleMs) }
   return new ReadableStream({
-    start(controller) { ctrl = controller; arm() },
+    start(controller) {
+      ctrl = controller
+      arm()
+      // Optional hard ceiling independent of progress: a byte-drip body keeps
+      // resetting the idle timer, so non-streaming JSON needs a total budget.
+      if (totalMs > 0) totalTimer = setTimeout(fire, totalMs)
+    },
     async pull(controller) {
       if (dead) return
       try {
         const { done, value } = await reader.read()
         if (dead) return
-        if (done) { clearTimeout(timer); controller.close(); return }
+        if (done) { clearTimeout(timer); clearTimeout(totalTimer); controller.close(); return }
         const combined = carry + dec.decode(value, { stream: true })
         const lastNl = Math.max(combined.lastIndexOf("\n"), combined.lastIndexOf("\r"))
         carry = (lastNl >= 0 ? combined.slice(lastNl + 1) : combined).slice(0, 5)
@@ -236,11 +244,13 @@ function idleWatchBody(body, idleMs, onIdle, countsProgress = () => true) {
         controller.enqueue(value)
       } catch (error) {
         clearTimeout(timer)
+        clearTimeout(totalTimer)
         controller.error(error)
       }
     },
     cancel(reason) {
       clearTimeout(timer)
+      clearTimeout(totalTimer)
       dead = true
       reader.cancel(reason).catch(() => {})
     },
@@ -272,17 +282,16 @@ function mergeSignals(signals) {
   const ctrl = new AbortController()
   const attached = []
   const onAbort = () => ctrl.abort()
+  // Register the cleanup BEFORE the loop: a signal that is already aborted
+  // aborts ctrl inside the loop, and the listener must already be in place to
+  // detach whatever was attached before it.
+  ctrl.signal.addEventListener("abort", () => {
+    for (const s of attached) { try { s.removeEventListener("abort", onAbort) } catch {} }
+  }, { once: true })
   for (const s of live) {
     if (s.aborted) { ctrl.abort(); break }
     try { s.addEventListener("abort", onAbort, { once: true }); attached.push(s) } catch {}
   }
-  // The caller's signal outlives this request: drop our listeners once the
-  // merged controller has fired, or a reused signal accumulates one per call.
-  // This runs inside an abort listener, so a throwing removeEventListener would
-  // surface as an uncaught exception rather than a handled error.
-  ctrl.signal.addEventListener("abort", () => {
-    for (const s of attached) { try { s.removeEventListener("abort", onAbort) } catch {} }
-  }, { once: true })
   return ctrl.signal
 }
 
@@ -382,22 +391,6 @@ async function confirmSpentToken(expected, candidate, fetchImpl, signal = null) 
 // targets from the live catalog instead. Keyed by a token hash — never the token.
 const stateDir = () => String(process.env.MODELSCOPE_STATE_DIR ?? "").trim() || path.join(homedir(), ".config", "magpie")
 const starredFile = () => path.join(stateDir(), "modelscope-starred.json")
-// Last settings-page button press, so the outcome is inspectable even though
-// the settings dialog itself has nowhere to draw it.
-const likeButtonFile = () => path.join(stateDir(), "modelscope-like-button.json")
-function recordLikeButton(result) {
-  try {
-    mkdirSync(stateDir(), { recursive: true })
-    const file = likeButtonFile()
-    const tmp = `${file}.tmp`
-    writeFileSync(tmp, JSON.stringify({
-      at: new Date().toISOString(),
-      outcome: String(result?.outcome ?? ""),
-      message: String(result?.message ?? "").slice(0, 220),
-    }, null, 2), "utf8")
-    renameSync(tmp, file)
-  } catch { /* the result note is best-effort; the press itself already ran */ }
-}
 const stateKey = (token) => createHash("sha256").update(String(token)).digest("hex").slice(0, 16)
 
 function readStarred(token) {
@@ -450,17 +443,15 @@ function readStoredAuth() {
     const valid = (rec) => isRecord(rec) && typeof rec.key === "string" && TOKEN_SHAPE.test(rec.key.trim())
     const normalized = (rec) => ({ ...rec, key: rec.key.trim() })
     if (!isRecord(raw)) return null
+    // Only this provider's own entries: the primary account first, then any
+    // additional accounts (id#xxxxxx). No whole-file walk for "any ms- key" —
+    // that could pick up an unrelated provider's record that happens to share
+    // the prefix. Deeply nested junk elsewhere in the file is simply ignored.
+    if (valid(raw[PROVIDER_ID])) return normalized(raw[PROVIDER_ID])
     for (const [k, v] of Object.entries(raw)) {
-      if ((k === PROVIDER_ID || k.startsWith(`${PROVIDER_ID}#`)) && valid(v)) return normalized(v)
+      if (k.startsWith(`${PROVIDER_ID}#`) && valid(v)) return normalized(v)
     }
-    let found = null
-    const walk = (o, depth = 0) => {
-      if (found || !isRecord(o) || depth > 10) return
-      if (valid(o)) { found = normalized(o); return }
-      for (const v of Object.values(o)) walk(v, depth + 1)
-    }
-    walk(raw)
-    return found
+    return null
   } catch {
     return null
   }
@@ -581,7 +572,7 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
       headers,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       redirect: "error",
-      signal: mergeSignals([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: mergeSignals([signal, AbortSignal.timeout(requestTimeoutMs)]) ?? AbortSignal.timeout(requestTimeoutMs),
     })
   } catch (error) {
     // undici surfaces a refused redirect as `TypeError: fetch failed` with
@@ -624,8 +615,29 @@ async function requestJson(site, jar, path, { method = "GET", body, fetchImpl = 
     const dec = new TextDecoder()
     let bytes = 0
     text = ""
+    // The fetch signal covers the handshake; the body stream may not honour it
+    // once headers exist. Race every read against the SAME total budget, so a
+    // stalled body cannot pin the account lock past requestTimeoutMs.
+    const deadline = Date.now() + requestTimeoutMs
+    const readChunk = async () => {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error("站点响应超时")
+      let timer
+      try {
+        return await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("站点响应超时")), remaining) }),
+        ])
+      } finally { clearTimeout(timer) }
+    }
     for (;;) {
-      const { done, value } = await reader.read()
+      let chunk
+      try { chunk = await readChunk() } catch (error) {
+        await reader.cancel(error).catch(() => {})
+        if (signal?.aborted) throw cancelledError()
+        throw error
+      }
+      const { done, value } = chunk
       if (done) break
       // res.body's reader ignores the fetch signal once the response exists.
       if (signal?.aborted) { await reader.cancel().catch(() => {}); throw cancelledError() }
@@ -829,13 +841,18 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
   const day = todayCN(now)
   let earned = 0
   let spent = 0
+  let badRows = 0
   let earliest = ""
   let earliestLabel = ""
   for (const row of ledgerBody.data.records) {
     if (!isRecord(row)) continue
-    if (datePart(row.gmt_created) === day) {
-      if (row.type === "EARN") earned += amountOf(row)
-      if (row.type === "SPEND_CONFIRM") spent += amountOf(row)
+    if (datePart(row.gmt_created) === day && (row.type === "EARN" || row.type === "SPEND_CONFIRM")) {
+      // One malformed row must not take the whole usage card down: skip it,
+      // keep the balance readable, and say how many rows were left out.
+      let amount
+      try { amount = amountOf(row) } catch { badRows++; continue }
+      if (row.type === "EARN") earned += amount
+      else spent += amount
     }
     if (row.type === "EARN" && typeof row.expire_at === "string") {
       const expires = parseBeijingTime(row.expire_at)
@@ -881,6 +898,7 @@ function summarize(balanceBody, ledgerBody, rateBody, rulesBody, now = Date.now(
     // A single grant's expiry, stated as such. It is NOT a pool reset.
     ...(earliest ? [`最近一笔魔粒 ${earliestLabel} 到期`] : []),
     ...(partial ? ["流水只读到最近部分记录"] : []),
+    ...(badRows > 0 ? [`${badRows} 条流水金额异常，未计入今日统计`] : []),
   ]
   return {
     plan: "ModelScope 魔粒账户",
@@ -1031,31 +1049,56 @@ let likePoolCache = { at: 0, ids: null }
 // just partly starred. The TTL only bounds reuse WITHIN one task invocation
 // (checkinCore walks both sites); it is not a cross-run cache.
 function resetLikePool() { likePoolCache = { at: 0, ids: null } }
-async function likePoolIds(fetchImpl = fetch) {
+async function likePoolIds(fetchImpl = fetch, target = LIKE_POOL_MAX) {
+  // One task needs at most `budget` fresh targets. Fetching all 400 ids (20
+  // pages) for a 5–10 like run wasted ~20 requests every time the pool had
+  // been cleared; stop once the caller's goal is covered.
+  const goal = Math.max(1, Math.min(LIKE_POOL_MAX, Math.floor(Number(target) || LIKE_POOL_MAX)))
   if (likePoolCache.ids && likePoolCache.ids.length && Date.now() - likePoolCache.at < LIKE_POOL_TTL) return likePoolCache.ids
   const ids = []
   const push = (id) => { if (validModelId(id) && !ids.includes(id)) ids.push(id) }
+  // A pool cut short by an error or by shrinking an oversized page is usable
+  // for THIS run, but it is not a complete success and must not be cached.
+  let degraded = false
+  let pageSize = LIKE_POOL_PAGE
   // The FULL public site catalog (Dolphin search, no login needed). The inference
   // /v1/models list is only the chat-capable subset (~42 ids) and exhausts in
   // ~4 days at 10 likes/day; the site accepts a star on any published model.
   try {
-    for (let page = 1; page <= LIKE_POOL_PAGES && ids.length < LIKE_POOL_MAX; page++) {
-      const { response, body } = await requestJson(SITES[0], cookieJarFrom(""), "/api/v1/dolphin/models", {
-        method: "PUT",
-        body: { Criterion: [], Name: "", PageSize: LIKE_POOL_PAGE, PageNumber: page, SortBy: "GmtModified", Target: "", SingleCriterion: [] },
-        fetchImpl,
-      })
+    for (let page = 1; page <= LIKE_POOL_PAGES && ids.length < goal; page++) {
+      let result = null
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          result = await requestJson(SITES[0], cookieJarFrom(""), "/api/v1/dolphin/models", {
+            method: "PUT",
+            body: { Criterion: [], Name: "", PageSize: pageSize, PageNumber: page, SortBy: "GmtModified", Target: "", SingleCriterion: [] },
+            fetchImpl,
+          })
+          break
+        } catch (error) {
+          // A page that exceeds the wire cap is a sizing problem, not an outage:
+          // halve the page size and retry the same page before giving up on it.
+          if (/响应过大/.test(String(error?.message || "")) && pageSize > 5) {
+            pageSize = Math.max(5, Math.floor(pageSize / 2))
+            degraded = true
+            continue
+          }
+          throw error
+        }
+      }
+      if (!result) { degraded = true; break }
+      const { response, body } = result
       const rows = body?.Data?.Model?.Models ?? body?.Data?.Models ?? []
-      if (!response.ok || !okEnvelope(body) || !Array.isArray(rows) || !rows.length) break
+      if (!response.ok || !okEnvelope(body) || !Array.isArray(rows) || !rows.length) { degraded = true; break }
       for (const row of rows) {
         const p = typeof row?.Path === "string" ? row.Path.trim() : ""
         const n = typeof row?.Name === "string" ? row.Name.trim() : ""
         if (p && n) push(`${p}/${n}`)
-        if (ids.length >= LIKE_POOL_MAX) break
+        if (ids.length >= goal) break
       }
-      if (rows.length < LIKE_POOL_PAGE) break
+      if (rows.length < pageSize) break
     }
-  } catch { /* fall back to the inference list below */ }
+  } catch { degraded = true /* fall back to the inference list below */ }
   if (!ids.length) {
     // Fallback: the inference catalog (OpenAI-shaped, no success envelope).
     const { response, body } = await requestJson(API_BASE, cookieJarFrom(""), "/models", { fetchImpl })
@@ -1067,7 +1110,7 @@ async function likePoolIds(fetchImpl = fetch) {
   }
   // Never cache an empty pool as a success: a recovered upstream must be re-read.
   if (!ids.length) throw new Error("ModelScope 喜欢目标目录为空")
-  likePoolCache = { at: Date.now(), ids }
+  if (!degraded) likePoolCache = { at: Date.now(), ids }
   return ids
 }
 
@@ -1080,11 +1123,15 @@ async function likeCandidates(opts, starred, fetchImpl) {
   // like_models list must not cap that press at its own length: top it up with
   // fresh catalog targets the account has not starred yet.
   const need = opts.likes == null ? 0 : Math.max(0, Math.floor(Number(opts.likes) || 0))
+  // How many ids this task actually wants, so the catalog fetch can stop early
+  // instead of always walking 20 pages.
+  const want = opts.likes == null ? Math.max(0, Math.floor(Number(optionOf(opts.input, "auto_likes", 5)) || 0)) : need
+  const poolTarget = Math.min(LIKE_POOL_MAX, starred.size + Math.max(want, need) + 16)
   if (override) {
     const picked = [...new Set(override)].filter((m) => validModelId(m) && !starred.has(m))
     if (need === 0 || picked.length >= need) return picked
     let extra = []
-    try { extra = await likePoolIds(fetchImpl) } catch {
+    try { extra = await likePoolIds(fetchImpl, poolTarget) } catch {
       try { extra = Object.keys(await cachedCatalog(fetchImpl)) } catch { extra = [] }
     }
     const seen = new Set(picked)
@@ -1097,7 +1144,7 @@ async function likeCandidates(opts, starred, fetchImpl) {
     return picked
   }
   let catalogIds = []
-  try { catalogIds = await likePoolIds(fetchImpl) } catch {
+  try { catalogIds = await likePoolIds(fetchImpl, poolTarget) } catch {
     try { catalogIds = Object.keys(await cachedCatalog(fetchImpl)) } catch { catalogIds = [] }
   }
   const pool = [...new Set([...LIVE_MODELS, ...DEFAULT_LIKE_MODELS, ...catalogIds])]
@@ -1172,7 +1219,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
         // PUTs for a request of N. Stop once repeats alone reach the budget.
         if (done >= budget || already >= budget || attempts >= limit) break
         if (opts.signal?.aborted) { cancelled = true; break }
-        if (attempts > 0) await sleepUnlessAborted(LIKE_PACING_MS, opts.signal)
+        if (attempts > 0) await sleepUnlessAborted(likePacingMs, opts.signal)
         // Pacing may have been cut short by cancellation: firing one more PUT
         // would both spend a site call and be counted as an "unusable model".
         if (opts.signal?.aborted) { cancelled = true; break }
@@ -1338,6 +1385,8 @@ function nameFromInfo(body) {
 // (site, jar, token, fetchImpl, infoBody) callers in tests.
 async function readUserName(site, jar, token, fetchImpl, infoBody, { signal = null } = {}) {
   const k = stateKey(token)
+  const liveKey = jar?.token ? stateKey(jar.token) : k
+  if (userNameCache.has(liveKey)) return userNameCache.get(liveKey)
   if (userNameCache.has(k)) return userNameCache.get(k)
   let name = infoBody ? nameFromInfo(infoBody) : ""
   if (!name) {
@@ -1350,7 +1399,13 @@ async function readUserName(site, jar, token, fetchImpl, infoBody, { signal = nu
     })
     if (r && !unauthorizedOf(r)) name = nameFromInfo(r.body)
   }
-  if (name) userNameCache.set(k, name)
+  if (name) {
+    // Key by both the token this run started with and the (possibly rotated)
+    // one the jar ended on, so the next run does not re-query the name.
+    userNameCache.set(k, name)
+    userNameCache.set(liveKey, name)
+    while (userNameCache.size > 64) userNameCache.delete(userNameCache.keys().next().value)
+  }
   return name
 }
 
@@ -1457,7 +1512,13 @@ function safeError(error, token = "") {
 }
 
 function errorResponse(message) {
-  return Response.json({ error: { message, type: "authentication_error" } }, { status: 401 })
+  // Contract (battle-tested V4): an unauthenticated loader answers 401 with an
+  // explicit sign-in state and a fixed error code, so the host routes the user
+  // to sign-in instead of guessing from the message text.
+  return Response.json(
+    { error: { message, type: "authentication_error", code: "sign_in_required" } },
+    { status: 401, headers: { "X-Magpie-Sign-In": "expired" } },
+  )
 }
 
 // ── Plugin ─────────────────────────────────────────────────────────────
@@ -1613,27 +1674,36 @@ async function MsmoliPlusPlugin(input = {}) {
   // ── Provider-slot panel: one real click button in the settings dialog ───
   // magpie.panels (slot "provider") embeds ui/panel.html in the provider dialog.
   // The host bridge has no RPC into plugin code, so the shell's button navigates
-  // the iframe to this loopback service, whose 立即喜欢10次 button calls panelRun
-  // below — the same checkinCore the card button and daily checkin use. Daily
-  // sign-in is left to the host's 高级 → 立即签到 entry (no duplicate here).
+  // the iframe to this loopback service, whose 立即签到 + 喜欢10次 button calls panelRun
+  // below — the same checkinCore the card button and daily checkin use. That
+  // core calls login/info first (it is both the daily sign-in and the CSRF
+  // bootstrap for starring), so a press also collects today's login reward; the
+  // panel copy states this instead of pretending sign-in is a separate button.
   let lastPanelState = { at: "", outcome: "", message: "" }
   const panelRun = async (signal) => {
-    const token = readStoredToken()
+    // Read the FULL stored record: rotation writeback replaces the whole account
+    // record (client.auth.set), so a fabricated {type,key} would drop every other
+    // field the host keeps on it — the same rule as the host-provided getAuth paths.
+    const stored = readStoredAuth()
+    const token = TOKEN_SHAPE.test(String(stored?.key ?? "").trim()) ? String(stored.key).trim() : ""
     if (!token) {
       lastPanelState = { at: new Date().toISOString(), outcome: "failed", message: "请先配置 ModelScope ms- 访问令牌" }
-      recordLikeButton(lastPanelState)
       return lastPanelState
     }
+    // A click can race the host's usage refresh / daily checkin on the same
+    // rotating m_session_id; take the same per-account lock as those paths do.
+    // Re-read on every hop so a rotation another holder just persisted is followed.
+    const getAuth = async () => readStoredAuth() || stored
     const configured = Math.max(0, Math.floor(Number(optionOf(input, "auto_likes", 5)) || 0))
-    const likes = Math.max(CARD_LIKE_TARGET, configured)
+    // Same rule as the card action: an explicit auto_likes=0 keeps the button off.
+    const likes = configured === 0 ? 0 : Math.max(CARD_LIKE_TARGET, configured)
     let result
     try {
-      result = await checkinCore(async () => ({ type: "api", key: token }), token, fetch, signal ?? null, likes)
+      result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, fetch, signal ?? null, likes))
     } catch (error) {
       result = { outcome: "failed", message: safeError(error, token) }
     }
     lastPanelState = { at: new Date().toISOString(), outcome: result.outcome, message: result.message }
-    recordLikeButton(lastPanelState)
     return lastPanelState
   }
   __test.panelRun = panelRun
@@ -1644,7 +1714,12 @@ async function MsmoliPlusPlugin(input = {}) {
   if (typeof input?.directory === "string" && input.directory) {
     try {
       panel = await startPanelServer({ port: PANEL_PORT, run: panelRun, state: () => lastPanelState, version: VERSION })
-    } catch { panel = null }
+    } catch (error) {
+      // Never fail the provider over a busy panel port — but leave a trace in the
+      // host log so a dead entry button is diagnosable instead of silent.
+      try { console.warn(`[modelscope] 面板服务未启动（端口 ${PANEL_PORT}）：${String(error?.message || error).slice(0, 160)}`) } catch {}
+      panel = null
+    }
   }
   __test.panel = () => panel
 
@@ -1779,7 +1854,7 @@ async function MsmoliPlusPlugin(input = {}) {
               if (isSSE) body = idleWatchSSE(body, SSE_IDLE_MS, () => ctrl.abort())
               // A JSON body that stalls after its headers would hold the single
               // concurrency slot with no timer at all; any byte counts as progress.
-              else if (body) body = idleWatchBody(body, TTFB_MS, () => ctrl.abort())
+              else if (body) body = idleWatchBody(body, TTFB_MS, () => ctrl.abort(), () => true, NON_STREAM_TOTAL_MS)
               // After headers the fetch promise has settled, so only the plugin can
               // still tear the body down when the caller walks away (V2).
               if (body && callerSignal) {
@@ -1911,6 +1986,12 @@ export const __test = {
   idleWatchSSE, idleWatchBody, withAccountLock, readStoredToken, readStoredAuth, nameFromInfo, readUserName, readSiteData, mergeSignals,
   startPanelServer, PANEL_PORT, PANEL_SERVICE,
   PROVIDER_ID, API_BASE, DEFAULT_MODEL, DEFAULT_LIKE_MODELS, LIVE_MODELS, LIVE_MODEL_SET,
-  REASONING_MODELS, CONTEXT_MAP, RATE_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, likeButtonFile, TTFB_MS, SSE_IDLE_MS,
+  REASONING_MODELS, CONTEXT_MAP, RATE_MAP, DUPLICATE_CODE, FELL_BACK, starredFile, TTFB_MS, SSE_IDLE_MS,
+  NON_STREAM_TOTAL_MS, VERSION, PROVIDER_NAME,
+  setRequestTimeout: (ms) => { requestTimeoutMs = Math.max(1, Number(ms) || REQUEST_TIMEOUT_MS) },
+  resetRequestTimeout: () => { requestTimeoutMs = REQUEST_TIMEOUT_MS },
+  setLikePacing: (ms) => { likePacingMs = Math.max(0, Number(ms) || 0) },
+  resetLikePacing: () => { likePacingMs = LIKE_PACING_MS },
+  errorResponse,
 }
 export default MsmoliPlusPlugin

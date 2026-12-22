@@ -1,7 +1,7 @@
 {
   "name": "modelscope",
-  "version": "0.4.3",
-  "description": "ModelScope Magicube usage dashboard, human-driven rewards checklist, and OpenAI-compatible model provider for Magpie",
+  "version": "0.4.4",
+  "description": "ModelScope Magicube usage dashboard, daily sign-in and like sweep, and OpenAI-compatible model provider for Magpie",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -14,6 +14,7 @@
     "tasks.html",
     "scripts",
     "test/plugin.test.mjs",
+    "test/panel.test.mjs",
     "test/fixtures",
     "LICENSE"
   ],
@@ -29,16 +30,19 @@
     "node": ">=18.13"
   },
   "scripts": {
-    "test": "node --test test/plugin.test.mjs",
-    "check": "node scripts/check.mjs"
+    "test": "node --test --test-force-exit test/plugin.test.mjs test/panel.test.mjs",
+    "check": "node scripts/check.mjs",
+    "measure": "node scripts/measure-models.mjs",
+    "verify-release": "node scripts/verify-release.mjs"
   },
   "magpie": {
-    "icon": "https://www.modelscope.cn/favicon.ico",
+    "name": "ModelScope 魔粒",
+    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236d5efc'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M14 46V18h8l10 14 10-14h8v28h-8V31l-10 14-10-14v15z' fill='%23fff'/%3E%3C/svg%3E",
     "panels": [
       {
         "slot": "provider",
         "file": "./ui/panel.html",
-        "title": "立即喜欢"
+        "title": "立即签到与喜欢"
       }
     ]
   },
@@ -48,4 +52,3 @@
   },
   "homepage": "https://github.com/nircikt/magpie-modelscope"
 }
-

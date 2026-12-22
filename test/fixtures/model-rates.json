@@ -1,12 +1,8 @@
 {
-  "source": "GET https://www.modelscope.cn/api/v1/inference/list_model_providers?ModelId=<id> -> Data.Providers[Name==\"ModelScope\"]",
-  "readAt": "2026-12-12",
-  "note": "Vendor-published per-call magicube cost. Docs define tiers 轻量 0.5 / 主流 1 / 旗舰 2; ledger model_tier standard=1, ultra=2 confirms.",
+  "source": "GET https://modelscope.cn/api/v1/inference/list_model_providers?ModelId=<id> -> Data.Providers[Name==\"ModelScope\"]",
+  "readAt": "2026-12-23",
+  "note": "Vendor-published per-call magicube cost, re-measured by scripts/measure-models.mjs for every live model. Dead/throttled ids are not listed; a model without a vendor figure must not declare rate (never 0). Qwen3.8-Flash-Next moved standard(1) -> ultra(2) since the 2026-12-12 read.",
   "models": {
-    "deepseek-ai/DeepSeek-V4-Pro-0813": {
-      "CostTier": "ultra",
-      "EstimatedMagicGrainCost": 2
-    },
     "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
       "CostTier": "ultra",
       "EstimatedMagicGrainCost": 2
@@ -23,29 +19,13 @@
       "CostTier": "standard",
       "EstimatedMagicGrainCost": 1
     },
-    "Qwen/Qwen3.5-122B-A10B": {
-      "CostTier": "standard",
-      "EstimatedMagicGrainCost": 1
-    },
-    "Qwen/Qwen3.5-27B": {
-      "CostTier": "standard",
-      "EstimatedMagicGrainCost": 1
-    },
-    "Qwen/Qwen3.5-35B-A3B": {
-      "CostTier": "standard",
-      "EstimatedMagicGrainCost": 1
-    },
-    "Qwen/Qwen3.5-397B-A17B": {
-      "CostTier": "ultra",
-      "EstimatedMagicGrainCost": 2
-    },
     "Qwen/Qwen3.8-27B": {
       "CostTier": "standard",
       "EstimatedMagicGrainCost": 1
     },
     "Qwen/Qwen3.8-Flash-Next": {
-      "CostTier": "standard",
-      "EstimatedMagicGrainCost": 1
+      "CostTier": "ultra",
+      "EstimatedMagicGrainCost": 2
     },
     "Qwen/Qwen4-35B-A3B": {
       "CostTier": "standard",
@@ -63,15 +43,15 @@
       "CostTier": "standard",
       "EstimatedMagicGrainCost": 1
     },
-    "XingChen-AGI/Xing4.1-Preview": {
+    "XingChen-AGI/Xing4.0-29B-A4B": {
       "CostTier": "standard",
       "EstimatedMagicGrainCost": 1
     },
-    "ZhipuAI/GLM-5.2": {
-      "CostTier": "ultra",
-      "EstimatedMagicGrainCost": 2
+    "XingChen-AGI/Xing4.0-29B-Intent": {
+      "CostTier": "standard",
+      "EstimatedMagicGrainCost": 1
     },
-    "ZhipuAI/GLM-4.7-Flash": {
+    "XingChen-AGI/Xing4.1-Preview": {
       "CostTier": "standard",
       "EstimatedMagicGrainCost": 1
     }

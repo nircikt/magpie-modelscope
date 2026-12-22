@@ -1,5 +1,50 @@
 # CHANGELOG
 
+## 0.4.4 — 2026-12-23：按审计 #586 修复全部 26 项
+
+**P0 模型集**
+
+- 全量实测 43 个目录 id（`scripts/measure-models.mjs`，证据 `test/fixtures/model-availability.json`）：13 live / 21 unavailable / 7 no-access / 2 throttled。旧 18 个里有 5 个已被上游下架（含默认 `Qwen/Qwen3.5-35B-A3B`，400 `has no provider supported`），`ZhipuAI/GLM-4.7-Flash` 连续两日 429 未定论，一并移出暴露集；新增实测可用的 `XingChen-AGI/Xing4.0-29B-A4B`、`Xing4.0-29B-Intent`。
+- `DEFAULT_MODEL` → `Qwen/Qwen3.8-27B`（实测 200，standard 档 1 魔粒，262144 上下文）。
+- 厂商倍率复测：`Qwen/Qwen3.8-Flash-Next` 已从 standard(1) 涨为 ultra(2)，`RATE_MAP` 与 fixture 同步；上下文全部按厂商 config.json 重录。
+- 新增维护脚本 `scripts/measure-models.mjs`（分类实测 + 厂商倍率/上下文；默认 7s 间隔、429 等 30s 重试一次）；`check.mjs` 断言暴露集 == 实测 live 集、默认模型实测可用、每个暴露模型有实测上下文与厂商倍率。
+
+**P1 凭据/并发/身份**
+
+- 面板 `panelRun` 改走 `lockAndRefresh`：与宿主 usage 刷新 / 每日 checkin 共用同一账号锁，不再并发轮换 `m_session_id`。
+- 面板不再伪造 `{type:"api",key}` 凭据：`getAuth` 返回 `readStoredAuth()` 的完整记录，轮换回写 `{...旧记录, key}` 保留 email/metadata 等字段（BUG #343 同类）。
+- 版本单一来源：`VERSION` 直接读 `package.json`；`/health`、UA、面板页脚不再报 0.4.2；`check.mjs` 断言 `VERSION === pkg.version`。
+
+**P2 安全/契约/文档**
+
+- `/api/state` 与 `/api/run` 一样必须带本次启动的 `x-panel-nonce`：沙箱 iframe 的 `Origin: null` 只用于 CORS 放行，别的网站的沙箱 iframe 没有 nonce 只能得到 403（修正了审计里「拒绝 null」的错误方向——宿主 iframe 导航后自身就是 opaque origin，拒绝 null 会复现 0.4.2 的 Failed to fetch）。
+- 未登录 loader 的 401 补齐契约字段：`X-Magpie-Sign-In: expired` + `error.code = "sign_in_required"`。
+- 面板与卡片按钮统一尊重 `auto_likes=0`（面板只签到不点喜欢）；残留 `auto_likes`/`like_models` 兼容读取在 README 说明。
+- 面板文案与按钮改为「立即签到 + 喜欢10次」，副标题如实说明一次点击 = 签到 + 喜欢（`login/info` 同时是登录奖励与 CSRF 前置）。
+- README 安装命令：`rm` 用仓库名、`add` 用 `#v0.4.4`（钉死 SHA 写在 Release 说明与本文件下方）；CHANGELOG 补齐 0.4.0/0.4.1 与 0.3.27–0.3.32；模型数改为实测的 13。
+- 面板生命周期：`/health` 增加 `startedAt`/`pid`；热重载交接按 `service` 标记跟随同服务旧版本，版本只作诊断；端口被外服务占用时写 `console.warn` 诊断而非静默。
+- `check.mjs` 从 48 项扩到 69 项：版本一致、模型实测证据、401 契约、真实 HTTP 探针（无 nonce 读 state=403、带 nonce=200、opaque 预检 204、CSP script nonce）、面板 `auto_likes=0`、面板轮换回写保留 email/metadata。
+
+**P3 健壮性/性能/工程**
+
+- `requestJson` 读体与同一个总预算赛跑：头部到达后流挂死也会在 `requestTimeoutMs`（默认 10s）内报「站点响应超时」并取消 reader，不再占住账号锁。
+- `idleWatchBody` 增加 `totalMs` 硬上限：非 SSE JSON 响应总预算 60s，滴字节上游不能靠重置空闲计时器长期占用并发槽。
+- `summarize` 单条坏流水只跳过该行并在窗口说明「N 条流水金额异常，未计入今日统计」，不再让整张用量卡失败；`amountOf` 本身仍对非法金额抛错。
+- `likePoolIds` 按本次任务目标提前停止分页（不再每次拉满 20 页/400 id）；页过大时自适应减半 `PageSize` 重试同页；降级得到的池本次可用但不写入缓存。
+- `readUserName` 同时按起始与轮换后的 token 缓存（上限 64 条）；`readStoredAuth` 只认 `msmoli-plus` 与 `msmoli-plus#…` 记录，不再全文件扫任意 `ms-` key，且优先主账号。
+- `mergeSignals` 先注册清理监听再挂接各信号，遇到已 aborted 信号时不会泄漏已挂的监听器。
+- 删除死产物 `modelscope-like-button.json` 及 `recordLikeButton`/`likeButtonFile`（只有测试读它，面板已自绘状态）。
+- 测试拆分：`test/panel.test.mjs`（面板服务真实 HTTP）独立于 `test/plugin.test.mjs`；`__test.setLikePacing` 让套件用 5ms 节拍，`--test-force-exit` 忽略常驻 unref 句柄，整套 122s → ~6s；新增 10 项回归（共 211）。
+- 新增 `.github/workflows/plugin-check.yml`（Node 22：自检 + 测试 + 编码扫描）；新增 `scripts/verify-release.mjs`（七门发布验证，支持 `--offline`，provider id 从 `PROVIDER_ID` 读取）。
+- README 增加任务清单页 `tasks.html` 入口。
+
+**P4 次要/加固**
+
+- CSP：`script-src` 改为逐响应 nonce，去掉 `'unsafe-inline'`；`frame-ancestors` 仍只允许 wails / 本机回环宿主。
+- `package.json` 增加 `magpie.name`（ModelScope 魔粒）与内嵌 data-URI SVG 图标（离线可用）；面板标题改为「立即签到与喜欢」。
+- `check.mjs` 断言外壳端口与 `PANEL_PORT` 一致。
+- 未做（记录在案）：`frame-ancestors` 仍允许回环端口（宿主嵌入 origin 随运行方式变化，收紧可能破坏面板嵌入）；面板固定 3510 端口未改为动态。
+
 ## 0.4.3
 
 - README 改为 WorkBuddy 风格的简洁介绍：一段能力说明、权威安装 spec、备份/验证命令、开发命令与面板行为。
@@ -9,5 +54,17 @@
 
 - 修复 provider 面板 iframe 高度过大与点击/刷新 `Failed to fetch`：外壳不再上报固定 620px，服务页按真实高度回报；补 `Origin: null` 与预检 CORS 应答、`::1` 双栈、版本 health 接管、Host/Origin 闸与「重新载入」。
 - 201 项单元测试 + 48 项交付自检全绿。
+
+## 0.4.1
+
+- 面板去掉与宿主「高级」区重复的签到按钮，只留「立即喜欢10次」。
+
+## 0.4.0
+
+- 设置页改为 provider 槽面板里的真点击按钮（自动签到 / 立即喜欢10次），删除插件选项开关。
+
+## 0.3.27–0.3.32
+
+- 0.3.27 精简任务清单页里不实的 MCP/Skill 影响力卡片；0.3.28 移除对智能体暴露的 tool 钩子（status/models/checkin），插件不再有任何工具/MCP 面；0.3.29 卡片按钮一次扫完当日喜欢配额（`max(10, auto_likes)`、短列表补齐、0 仍关闭）并补实机验证脚本；0.3.30–0.3.31 设置页喜欢按钮（`like_now` 上升沿触发、结果落盘 `modelscope-like-button.json`）；0.3.32 设置页按钮改由用量刷新拾取上升沿，自检隔离状态目录。
 
 更早的变更记录见 Git 历史：`git log --oneline`。
