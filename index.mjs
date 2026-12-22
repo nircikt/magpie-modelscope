@@ -440,7 +440,10 @@ function readStoredAuth() {
     const raw = JSON.parse(readFileSync(file, "utf8"))
     // Same normalization as tokenOf: a pasted key with a trailing newline must
     // not make the readers report "未登录" while chat and usage work.
-    const valid = (rec) => isRecord(rec) && typeof rec.key === "string" && TOKEN_SHAPE.test(rec.key.trim())
+    // Same shape gate as tokenOf/persistRotation: a record without type "api"
+    // must not be usable, or the panel could sign in with it yet never follow
+    // or write back a rotation (both of those paths require type === "api").
+    const valid = (rec) => isRecord(rec) && rec.type === "api" && typeof rec.key === "string" && TOKEN_SHAPE.test(rec.key.trim())
     const normalized = (rec) => ({ ...rec, key: rec.key.trim() })
     if (!isRecord(raw)) return null
     // Only this provider's own entries: the primary account first, then any

@@ -3273,6 +3273,24 @@ test("readStoredAuth only reads this provider's own records", () => {
   } finally { if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
 })
 
+test("a record without type=api is unusable everywhere (read, panel, rotation)", async () => {
+  const file = nodePath.join(STATE_TMP, "typeless-auth.json")
+  writeFileSync(file, JSON.stringify({ "msmoli-plus": { key: "ms-" + "typeless-token-1" } }), "utf8")
+  const prev = process.env.MODELSCOPE_AUTH_FILE
+  process.env.MODELSCOPE_AUTH_FILE = file
+  const orig = globalThis.fetch
+  let loginHits = 0
+  globalThis.fetch = async (url) => { if (String(url).endsWith("/login/info")) loginHits++; return json({ success: true, data: {} }) }
+  try {
+    assert.equal(readStoredAuth(), null, "same gate as tokenOf/persistRotation")
+    assert.equal(__test.readStoredToken(), "")
+    await pluginFactory({ magpie: { option: () => 0 } })
+    const r = await __test.panelRun(null)
+    assert.equal(r.outcome, "failed")
+    assert.equal(loginHits, 0, "no site work on an unusable record")
+  } finally { globalThis.fetch = orig; if (prev === undefined) delete process.env.MODELSCOPE_AUTH_FILE; else process.env.MODELSCOPE_AUTH_FILE = prev }
+})
+
 test("panelRun serializes with the host checkin on the same rotating account", async () => {
   const KEY = "ms-" + "panel-lock-token"
   const authFile = nodePath.join(STATE_TMP, "panel-lock-auth.json")
@@ -3323,6 +3341,5 @@ test("cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)
 })
-
 
 

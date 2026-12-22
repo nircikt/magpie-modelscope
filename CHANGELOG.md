@@ -14,6 +14,7 @@
 - 面板 `panelRun` 改走 `lockAndRefresh`：与宿主 usage 刷新 / 每日 checkin 共用同一账号锁，不再并发轮换 `m_session_id`。
 - 面板不再伪造 `{type:"api",key}` 凭据：`getAuth` 返回 `readStoredAuth()` 的完整记录，轮换回写 `{...旧记录, key}` 保留 email/metadata 等字段（BUG #343 同类）。
 - 版本单一来源：`VERSION` 直接读 `package.json`；`/health`、UA、面板页脚不再报 0.4.2；`check.mjs` 断言 `VERSION === pkg.version`。
+- 独立复核修正：`readStoredAuth` 的合法性闸与 `tokenOf`/`persistRotation` 对齐（必须 `type:"api"`），异常或外部写入的无 type 记录不再被面板当成可用凭据（否则能签到却不会跟随/回写轮换）；新增回归测试。
 
 **P2 安全/契约/文档**
 
