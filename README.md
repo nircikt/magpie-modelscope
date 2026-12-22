@@ -7,14 +7,16 @@ ModelScope 魔粒 provider plugin for magpie：模型调用、魔粒用量卡片
 先备份 `plugin-auth.json`、`providers.json`、`plugins.json`、`limit-notices.json`，再执行：
 
 ```powershell
-magpie plugin rm github:nircikt/magpie-modelscope
+magpie plugin rm modelscope
 magpie plugin add github:nircikt/magpie-modelscope#v0.4.4
-magpie plugin login msmoli-plus api
 magpie provider on msmoli-plus
+# 仅全新安装（从未登录过）需要：
+# magpie plugin login msmoli-plus api
 ```
 
-- `rm` 用仓库名即可命中任何已装版本（不再写死某一版的 commit SHA）。
+- `rm` 用包短名 `modelscope`：实测命中任意已装版本（0.4.1–0.4.3 升级路径均可用）；直接写 `github:nircikt/magpie-modelscope` 或带 `#sha` 的完整 spec 会报 `no plugin`，写死某一版旧 SHA 更会失效。
 - `add` 的 `#v0.4.4` 指向 annotated tag；要钉死 commit，用该 tag 的 SHA（`git rev-parse v0.4.4^{commit}`，或 Release 页给出的完整 SHA），例如 `github:nircikt/magpie-modelscope#<40位SHA>`。每个 Release 的说明里都附有当次的钉死命令。
+- 升级已登录账号不需要重新 `login`；`add` 后执行一次 `magpie provider on msmoli-plus`，确保供应商开关是 on（0.4.4 实机升级时 add 后条目在但开关需要重开）。
 - 验证：`magpie plugin list`（应显示 `(modelscope 0.4.4) on`、`msmoli-plus (ModelScope 魔粒, 13 models) signed in`）、`magpie providers`、`magpie quota refresh msmoli-plus`、`magpie provider test msmoli-plus Qwen/Qwen3.8-27B`（带明确模型名，避免无参探测被限流误判）、网关 SSE 实测。
 
 ## 模型集：实测可用，不随目录腐烂
