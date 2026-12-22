@@ -1004,6 +1004,20 @@ function optionOf(input, key, fallback) {
   }
 }
 
+// The host answers "" for an option that isn't set (battle-tested #253), and
+// `Number("") || 0` reads that as an explicit "0". This plugin declares no
+// options any more (options: []), so an empty answer is the normal case — and
+// reading it as 0 silently turned the card button, the panel button and the
+// daily task into sign-in-only runs. Only a real 0 switches likes off.
+function likeCountOption(input, fallback = 5) {
+  const raw = optionOf(input, "auto_likes", null)
+  if (raw === null || raw === undefined) return fallback
+  const text = String(raw).trim()
+  if (!text) return fallback
+  const value = Number(text)
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
+}
+
 function listOf(value, fallback) {
   if (Array.isArray(value) && value.length) return value.map(String).filter(Boolean)
   if (typeof value === "string" && value.trim()) return value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)
@@ -1128,7 +1142,7 @@ async function likeCandidates(opts, starred, fetchImpl) {
   const need = opts.likes == null ? 0 : Math.max(0, Math.floor(Number(opts.likes) || 0))
   // How many ids this task actually wants, so the catalog fetch can stop early
   // instead of always walking 20 pages.
-  const want = opts.likes == null ? Math.max(0, Math.floor(Number(optionOf(opts.input, "auto_likes", 5)) || 0)) : need
+  const want = opts.likes == null ? likeCountOption(opts.input, 5) : need
   const poolTarget = Math.min(LIKE_POOL_MAX, starred.size + Math.max(want, need) + 16)
   if (override) {
     const picked = [...new Set(override)].filter((m) => validModelId(m) && !starred.has(m))
@@ -1191,7 +1205,7 @@ async function runTasks(site, jar, opts, fetchImpl) {
   //    static list does not exhaust into permanent 400 "重复操作".
   //    opts.likes is the card button's explicit sweep (one press = the day's
   //    quota); the scheduled daily run keeps the configured auto_likes option.
-  const configuredLikes = Math.max(0, Math.floor(Number(optionOf(opts.input, "auto_likes", 5)) || 0))
+  const configuredLikes = likeCountOption(opts.input, 5)
   const want = opts.likes == null ? configuredLikes : Math.max(0, Math.floor(Number(opts.likes) || 0))
   let likeGain = null
   let attempts = 0
@@ -1697,7 +1711,7 @@ async function MsmoliPlusPlugin(input = {}) {
     // rotating m_session_id; take the same per-account lock as those paths do.
     // Re-read on every hop so a rotation another holder just persisted is followed.
     const getAuth = async () => readStoredAuth() || stored
-    const configured = Math.max(0, Math.floor(Number(optionOf(input, "auto_likes", 5)) || 0))
+    const configured = likeCountOption(input, 5)
     // Same rule as the card action: an explicit auto_likes=0 keeps the button off.
     const likes = configured === 0 ? 0 : Math.max(CARD_LIKE_TARGET, configured)
     let result
@@ -1949,7 +1963,7 @@ async function MsmoliPlusPlugin(input = {}) {
           // user's larger auto_likes setting; the site's today_remain still caps it.
           // An explicit auto_likes=0 stays off — the button must not like behind a
           // switched-off option.
-          const configured = Math.max(0, Math.floor(Number(optionOf(input, "auto_likes", 5)) || 0))
+          const configured = likeCountOption(input, 5)
           const likes = configured === 0 ? 0 : Math.max(CARD_LIKE_TARGET, configured)
           const result = await lockAndRefresh(getAuth, token, (fresh) => checkinCore(getAuth, fresh, fetch, signal ?? null, likes))
           return { message: result.message || result.outcome }
@@ -1980,7 +1994,7 @@ async function MsmoliPlusPlugin(input = {}) {
 
 // Object export only: magpie treats exported functions as plugin entry points.
 export const __test = {
-  tokenOf, okEnvelope, duplicateOf, catalogFrom, todayCN, datePart, parseBeijingTime,
+  tokenOf, okEnvelope, duplicateOf, catalogFrom, todayCN, datePart, parseBeijingTime, likeCountOption,
   amountOf, summarize, safeError, modelEntry, cookieJarFrom, parseSetCookie,
   listOf, optionOf, runTasks, unauthorizedOf, ruleMapOf, earnedOf, likeCandidates,
   numeric, readRules, readLedger, requestJson,

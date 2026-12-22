@@ -1,6 +1,6 @@
 {
   "name": "modelscope",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "ModelScope Magicube usage dashboard, daily sign-in and like sweep, and OpenAI-compatible model provider for Magpie",
   "type": "module",
   "main": "./index.mjs",

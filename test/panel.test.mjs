@@ -266,6 +266,23 @@ test("the loopback panel binds only when the host passes a state directory", asy
   assert.equal(__test.panel(), null, "unit-test instances bind no port")
 })
 
+test("the panel button sweeps likes when the host answers \"\" for auto_likes", async () => {
+  // The host answers "" for an option that isn't set; treating that as an
+  // explicit 0 made the button sign in and like nothing (2026-12-23, v0.4.5).
+  const site = triggerSite()
+  const orig = globalThis.fetch
+  globalThis.fetch = site.fetchImpl
+  const restoreAuth = triggerAuthFile("panel-empty-option")
+  await pluginFactory({ magpie: { option: (_p, k) => (k === "like_models" ? site.targets.join(",") : "") } })
+  const srv = await __test.startPanelServer({ port: 0, run: __test.panelRun, state: __test.panelState })
+  try {
+    const res = await panelPost(srv, "likes")
+    assert.equal(res.status, 200)
+    const j = await res.json()
+    assert.equal(site.count(), 3, `one click sweeps the remaining quota: ${site.count()} (${j.message})`)
+  } finally { await srv.close(); globalThis.fetch = orig; restoreAuth() }
+})
+
 test("panel cleanup temp state dir", () => {
   rmSync(STATE_TMP, { recursive: true, force: true })
   assert.ok(true)

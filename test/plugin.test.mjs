@@ -3342,4 +3342,18 @@ test("cleanup temp state dir", () => {
   assert.ok(true)
 })
 
+test("an unset auto_likes option is the default, not an explicit zero", () => {
+  // The host answers "" for an option that isn't set (battle-tested #253), and
+  // `Number("") || 0` read that as "the reader switched likes off": the panel
+  // button, the card button and the daily task all became sign-in-only runs.
+  const withOption = (value) => ({ magpie: { option: (_p, k) => (k === "auto_likes" ? value : undefined) } })
+  assert.equal(__test.likeCountOption(withOption(""), 5), 5, '"" is unset')
+  assert.equal(__test.likeCountOption(withOption("   "), 5), 5, "blank is unset")
+  assert.equal(__test.likeCountOption(withOption(undefined), 5), 5, "undefined is unset")
+  assert.equal(__test.likeCountOption(withOption(null), 5), 5, "null is unset")
+  assert.equal(__test.likeCountOption(withOption("0"), 5), 0, "an explicit 0 still switches likes off")
+  assert.equal(__test.likeCountOption(withOption(0), 5), 0, "a numeric 0 still switches likes off")
+  assert.equal(__test.likeCountOption(withOption("7"), 5), 7, "a real count is kept")
+  assert.equal(__test.likeCountOption({}, 5), 5, "no option channel at all falls back")
+})
 
